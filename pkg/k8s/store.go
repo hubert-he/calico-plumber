@@ -17,12 +17,29 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/tools/cache"
 )
+
+type cachedCalicoState struct {
+	rawPools      []RawIPPool
+	rawBlocks     []RawIPAMBlock
+	rawAffinities []RawBlockAffinity
+	installInfo   CalicoInstallInfo
+	felixCfg      FelixConfigInfo
+	bgpCfg        BGPConfigInfo
+	bgpPeers      []RawBGPPeer
+	calicoPols    []RawCalicoPolicy
+	kpMeta        kubeProxyConfigMeta
+}
 
 // Store maintains an in-memory synchronized cache of Kubernetes & Calico resources.
 type Store struct {
 	clients *Clients
 	mu      sync.RWMutex
+
+	calicoMu    sync.RWMutex
+	calicoCache cachedCalicoState
 
 	updatedAt        time.Time
 	k8sVersion       string
@@ -85,75 +102,308 @@ func NewStore(clients *Clients) *Store {
 	}
 }
 
-// Start performs an initial sync and runs periodic refreshes until ctx is cancelled.
+// Start initializes streaming SharedInformers (List-once + Watch) for core Kubernetes objects
+// and a calm watch-cached background sync for Calico CRDs so 50+ node clusters experience near-zero APIServer load.
 func (s *Store) Start(ctx context.Context, interval time.Duration) error {
 	if sv, err := s.clients.Typed.Discovery().ServerVersion(); err == nil {
 		s.mu.Lock()
 		s.k8sVersion = sv.GitVersion
 		s.mu.Unlock()
 	}
-	if err := s.Refresh(ctx); err != nil {
-		log.Printf("[k8s-store] initial refresh warning: %v", err)
+
+	dirtyCh := make(chan struct{}, 1)
+	markDirty := func() {
+		select {
+		case dirtyCh <- struct{}{}:
+		default:
+		}
+	}
+	handler := cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(_ interface{}) { markDirty() },
+		UpdateFunc: func(_, _ interface{}) { markDirty() },
+		DeleteFunc: func(_ interface{}) { markDirty() },
+	}
+
+	factory := informers.NewSharedInformerFactory(s.clients.Typed, 10*time.Minute)
+	nodeInf := factory.Core().V1().Nodes()
+	nsInf := factory.Core().V1().Namespaces()
+	podInf := factory.Core().V1().Pods()
+	svcInf := factory.Core().V1().Services()
+	epSliceInf := factory.Discovery().V1().EndpointSlices()
+	deployInf := factory.Apps().V1().Deployments()
+	stsInf := factory.Apps().V1().StatefulSets()
+	dsInf := factory.Apps().V1().DaemonSets()
+	rsInf := factory.Apps().V1().ReplicaSets()
+	npInf := factory.Networking().V1().NetworkPolicies()
+
+	_, _ = nodeInf.Informer().AddEventHandler(handler)
+	_, _ = nsInf.Informer().AddEventHandler(handler)
+	_, _ = podInf.Informer().AddEventHandler(handler)
+	_, _ = svcInf.Informer().AddEventHandler(handler)
+	_, _ = epSliceInf.Informer().AddEventHandler(handler)
+	_, _ = deployInf.Informer().AddEventHandler(handler)
+	_, _ = stsInf.Informer().AddEventHandler(handler)
+	_, _ = dsInf.Informer().AddEventHandler(handler)
+	_, _ = rsInf.Informer().AddEventHandler(handler)
+	_, _ = npInf.Informer().AddEventHandler(handler)
+
+	factory.Start(ctx.Done())
+
+	syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	synced := factory.WaitForCacheSync(syncCtx.Done())
+	cancel()
+
+	allSynced := len(synced) > 0
+	for _, ok := range synced {
+		if !ok {
+			allSynced = false
+			break
+		}
+	}
+
+	// Initial Calico CRD & ConfigMap sync (quorum read once, watch-cache thereafter)
+	s.syncCalicoState(ctx, false)
+
+	rebuildFromInformers := func() {
+		nodes, err := nodeInf.Lister().List(labels.Everything())
+		if err != nil {
+			return
+		}
+		nss, _ := nsInf.Lister().List(labels.Everything())
+		pods, err := podInf.Lister().List(labels.Everything())
+		if err != nil {
+			return
+		}
+		svcs, _ := svcInf.Lister().List(labels.Everything())
+		epSlices, _ := epSliceInf.Lister().List(labels.Everything())
+		deploys, _ := deployInf.Lister().List(labels.Everything())
+		stss, _ := stsInf.Lister().List(labels.Everything())
+		dss, _ := dsInf.Lister().List(labels.Everything())
+		rss, _ := rsInf.Lister().List(labels.Everything())
+		nps, _ := npInf.Lister().List(labels.Everything())
+
+		s.calicoMu.RLock()
+		cal := s.calicoCache
+		s.calicoMu.RUnlock()
+
+		s.applyObjects(nodes, nss, pods, svcs, epSlices, deploys, stss, dss, rss, nps, cal)
+	}
+
+	if allSynced {
+		rebuildFromInformers()
+		log.Printf("[k8s-store] SharedInformers synced (streaming Watch active)")
+	} else {
+		log.Printf("[k8s-store] Informer initial sync incomplete; running fallback Refresh")
+		if err := s.Refresh(ctx); err != nil {
+			log.Printf("[k8s-store] initial refresh warning: %v", err)
+		}
+	}
+
+	// Coalesced event-driven rebuild loop (zero CPU/allocs when cluster is steady; <500ms reaction on Pod/Endpoint changes)
+	go func() {
+		var debounce *time.Timer
+		var debounceC <-chan time.Time
+		for {
+			select {
+			case <-ctx.Done():
+				if debounce != nil {
+					debounce.Stop()
+				}
+				return
+			case <-dirtyCh:
+				if debounce == nil {
+					debounce = time.NewTimer(500 * time.Millisecond)
+					debounceC = debounce.C
+				}
+			case <-debounceC:
+				debounce = nil
+				debounceC = nil
+				rebuildFromInformers()
+			}
+		}
+	}()
+
+	// Calm periodic sync for Calico CRDs & kube-proxy ConfigMap via APIServer watch-cache (ResourceVersion="0")
+	crdInterval := interval
+	if crdInterval < 30*time.Second {
+		crdInterval = 30 * time.Second
 	}
 	go func() {
-		ticker := time.NewTicker(interval)
+		ticker := time.NewTicker(crdInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := s.Refresh(ctx); err != nil {
-					log.Printf("[k8s-store] refresh error: %v", err)
-				}
+				s.syncCalicoState(ctx, true)
+				markDirty()
 			}
 		}
 	}()
+
 	return nil
 }
 
-// Refresh syncs all core Kubernetes and Calico resources into memory.
+func (s *Store) syncCalicoState(ctx context.Context, useWatchCache bool) cachedCalicoState {
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	opts := metav1.ListOptions{}
+	if useWatchCache {
+		opts.ResourceVersion = "0"
+	}
+	cal := cachedCalicoState{
+		rawPools:      s.listIPPools(cctx, opts),
+		rawBlocks:     s.listIPAMBlocks(cctx, opts),
+		rawAffinities: s.listBlockAffinities(cctx, opts),
+		installInfo:   s.readInstallation(cctx, opts),
+		felixCfg:      s.readFelixConfig(cctx, opts),
+		bgpCfg:        s.readBGPConfig(cctx, opts),
+		bgpPeers:      s.listBGPPeers(cctx, opts),
+		calicoPols:    s.listCalicoPolicies(cctx, opts),
+		kpMeta:        s.readKubeProxyConfigMap(cctx, opts),
+	}
+	s.calicoMu.Lock()
+	s.calicoCache = cal
+	s.calicoMu.Unlock()
+	return cal
+}
+
+// Refresh syncs all core Kubernetes and Calico resources into memory (direct List fallback).
 func (s *Store) Refresh(ctx context.Context) error {
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	nodesList, err := s.clients.Typed.CoreV1().Nodes().List(cctx, metav1.ListOptions{})
+	// Use kube-apiserver watch-cache (ResourceVersion="0") after initial quorum sync to avoid hammering etcd on large clusters.
+	s.mu.RLock()
+	useWatchCache := s.hasInitialSync
+	s.mu.RUnlock()
+	listOpts := metav1.ListOptions{}
+	if useWatchCache {
+		listOpts.ResourceVersion = "0"
+	}
+
+	nodesList, err := s.clients.Typed.CoreV1().Nodes().List(cctx, listOpts)
 	if err != nil {
 		return fmt.Errorf("list nodes: %w", err)
 	}
-	nsList, _ := s.clients.Typed.CoreV1().Namespaces().List(cctx, metav1.ListOptions{})
-	podsList, err := s.clients.Typed.CoreV1().Pods("").List(cctx, metav1.ListOptions{})
+	nsList, _ := s.clients.Typed.CoreV1().Namespaces().List(cctx, listOpts)
+	podsList, err := s.clients.Typed.CoreV1().Pods("").List(cctx, listOpts)
 	if err != nil {
 		return fmt.Errorf("list pods: %w", err)
 	}
-	svcList, _ := s.clients.Typed.CoreV1().Services("").List(cctx, metav1.ListOptions{})
-	epSliceList, _ := s.clients.Typed.DiscoveryV1().EndpointSlices("").List(cctx, metav1.ListOptions{})
-	deployList, _ := s.clients.Typed.AppsV1().Deployments("").List(cctx, metav1.ListOptions{})
-	stsList, _ := s.clients.Typed.AppsV1().StatefulSets("").List(cctx, metav1.ListOptions{})
-	dsList, _ := s.clients.Typed.AppsV1().DaemonSets("").List(cctx, metav1.ListOptions{})
-	rsList, _ := s.clients.Typed.AppsV1().ReplicaSets("").List(cctx, metav1.ListOptions{})
-	npList, _ := s.clients.Typed.NetworkingV1().NetworkPolicies("").List(cctx, metav1.ListOptions{})
+	svcList, _ := s.clients.Typed.CoreV1().Services("").List(cctx, listOpts)
+	epSliceList, _ := s.clients.Typed.DiscoveryV1().EndpointSlices("").List(cctx, listOpts)
+	deployList, _ := s.clients.Typed.AppsV1().Deployments("").List(cctx, listOpts)
+	stsList, _ := s.clients.Typed.AppsV1().StatefulSets("").List(cctx, listOpts)
+	dsList, _ := s.clients.Typed.AppsV1().DaemonSets("").List(cctx, listOpts)
+	rsList, _ := s.clients.Typed.AppsV1().ReplicaSets("").List(cctx, listOpts)
+	npList, _ := s.clients.Typed.NetworkingV1().NetworkPolicies("").List(cctx, listOpts)
 
-	kpMeta := s.readKubeProxyConfigMap(cctx)
-
-	// ReplicaSet -> Deployment mapping
-	rsOwners := make(map[string]ownerRef)
+	nodes := make([]*corev1.Node, len(nodesList.Items))
+	for i := range nodesList.Items {
+		nodes[i] = &nodesList.Items[i]
+	}
+	var nss []*corev1.Namespace
+	if nsList != nil {
+		nss = make([]*corev1.Namespace, len(nsList.Items))
+		for i := range nsList.Items {
+			nss[i] = &nsList.Items[i]
+		}
+	}
+	pods := make([]*corev1.Pod, len(podsList.Items))
+	for i := range podsList.Items {
+		pods[i] = &podsList.Items[i]
+	}
+	var svcs []*corev1.Service
+	if svcList != nil {
+		svcs = make([]*corev1.Service, len(svcList.Items))
+		for i := range svcList.Items {
+			svcs[i] = &svcList.Items[i]
+		}
+	}
+	var epSlices []*discoveryv1.EndpointSlice
+	if epSliceList != nil {
+		epSlices = make([]*discoveryv1.EndpointSlice, len(epSliceList.Items))
+		for i := range epSliceList.Items {
+			epSlices[i] = &epSliceList.Items[i]
+		}
+	}
+	var deploys []*appsv1.Deployment
+	if deployList != nil {
+		deploys = make([]*appsv1.Deployment, len(deployList.Items))
+		for i := range deployList.Items {
+			deploys[i] = &deployList.Items[i]
+		}
+	}
+	var stss []*appsv1.StatefulSet
+	if stsList != nil {
+		stss = make([]*appsv1.StatefulSet, len(stsList.Items))
+		for i := range stsList.Items {
+			stss[i] = &stsList.Items[i]
+		}
+	}
+	var dss []*appsv1.DaemonSet
+	if dsList != nil {
+		dss = make([]*appsv1.DaemonSet, len(dsList.Items))
+		for i := range dsList.Items {
+			dss[i] = &dsList.Items[i]
+		}
+	}
+	var rss []*appsv1.ReplicaSet
 	if rsList != nil {
-		for _, rs := range rsList.Items {
-			for _, ref := range rs.OwnerReferences {
-				if ref.Kind == "Deployment" {
-					rsOwners[rs.Namespace+"/"+rs.Name] = ownerRef{kind: "Deployment", name: ref.Name}
-					break
-				}
+		rss = make([]*appsv1.ReplicaSet, len(rsList.Items))
+		for i := range rsList.Items {
+			rss[i] = &rsList.Items[i]
+		}
+	}
+	var nps []*networkingv1.NetworkPolicy
+	if npList != nil {
+		nps = make([]*networkingv1.NetworkPolicy, len(npList.Items))
+		for i := range npList.Items {
+			nps[i] = &npList.Items[i]
+		}
+	}
+
+	cal := s.syncCalicoState(ctx, useWatchCache)
+	s.applyObjects(nodes, nss, pods, svcs, epSlices, deploys, stss, dss, rss, nps, cal)
+	return nil
+}
+
+func (s *Store) applyObjects(
+	nodes []*corev1.Node,
+	nss []*corev1.Namespace,
+	pods []*corev1.Pod,
+	svcs []*corev1.Service,
+	epSlicesList []*discoveryv1.EndpointSlice,
+	deploys []*appsv1.Deployment,
+	stss []*appsv1.StatefulSet,
+	dss []*appsv1.DaemonSet,
+	rss []*appsv1.ReplicaSet,
+	nps []*networkingv1.NetworkPolicy,
+	cal cachedCalicoState,
+) {
+	// ReplicaSet -> Deployment mapping
+	rsOwners := make(map[string]ownerRef, len(rss))
+	for _, rs := range rss {
+		if rs == nil {
+			continue
+		}
+		for _, ref := range rs.OwnerReferences {
+			if ref.Kind == "Deployment" {
+				rsOwners[rs.Namespace+"/"+rs.Name] = ownerRef{kind: "Deployment", name: ref.Name}
+				break
 			}
 		}
 	}
 
 	// Build nodes maps
-	nodesMap := make(map[string]*corev1.Node, len(nodesList.Items))
-	nodeByIP := make(map[string]*corev1.Node, len(nodesList.Items))
-	for i := range nodesList.Items {
-		n := &nodesList.Items[i]
+	nodesMap := make(map[string]*corev1.Node, len(nodes))
+	nodeByIP := make(map[string]*corev1.Node, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
 		nodesMap[n.Name] = n
 		if ip := NodeInternalIP(n); ip != "" {
 			nodeByIP[ip] = n
@@ -161,24 +411,27 @@ func (s *Store) Refresh(ctx context.Context) error {
 	}
 
 	// Namespaces
-	namespaces := make([]string, 0)
-	nsLabels := make(map[string]map[string]string)
-	if nsList != nil {
-		for _, ns := range nsList.Items {
-			namespaces = append(namespaces, ns.Name)
-			nsLabels[ns.Name] = ns.Labels
+	namespaces := make([]string, 0, len(nss))
+	nsLabels := make(map[string]map[string]string, len(nss))
+	for _, ns := range nss {
+		if ns == nil {
+			continue
 		}
-		sort.Strings(namespaces)
+		namespaces = append(namespaces, ns.Name)
+		nsLabels[ns.Name] = ns.Labels
 	}
+	sort.Strings(namespaces)
 
 	// Pods
-	podsMap := make(map[string]*corev1.Pod, len(podsList.Items))
-	podsByIP := make(map[string]*corev1.Pod, len(podsList.Items))
-	podBriefs := make(map[string]model.PodBrief, len(podsList.Items))
-	podBriefsByIP := make(map[string]model.PodBrief, len(podsList.Items))
+	podsMap := make(map[string]*corev1.Pod, len(pods))
+	podsByIP := make(map[string]*corev1.Pod, len(pods))
+	podBriefs := make(map[string]model.PodBrief, len(pods))
+	podBriefsByIP := make(map[string]model.PodBrief, len(pods))
 
-	for i := range podsList.Items {
-		p := &podsList.Items[i]
+	for _, p := range pods {
+		if p == nil {
+			continue
+		}
 		key := p.Namespace + "/" + p.Name
 		podsMap[key] = p
 		wkKind, wkName := resolvePodWorkload(p, rsOwners)
@@ -203,43 +456,33 @@ func (s *Store) Refresh(ctx context.Context) error {
 	}
 
 	// Services & EndpointSlices
-	svcMap := make(map[string]*corev1.Service)
-	svcByIP := make(map[string]*corev1.Service)
-	if svcList != nil {
-		for i := range svcList.Items {
-			svc := &svcList.Items[i]
-			svcMap[svc.Namespace+"/"+svc.Name] = svc
-			if svc.Spec.ClusterIP != "" && svc.Spec.ClusterIP != "None" {
-				svcByIP[svc.Spec.ClusterIP] = svc
-			}
+	svcMap := make(map[string]*corev1.Service, len(svcs))
+	svcByIP := make(map[string]*corev1.Service, len(svcs))
+	for _, svc := range svcs {
+		if svc == nil {
+			continue
+		}
+		svcMap[svc.Namespace+"/"+svc.Name] = svc
+		if svc.Spec.ClusterIP != "" && svc.Spec.ClusterIP != "None" {
+			svcByIP[svc.Spec.ClusterIP] = svc
 		}
 	}
 	epSlices := make(map[string][]*discoveryv1.EndpointSlice)
-	if epSliceList != nil {
-		for i := range epSliceList.Items {
-			es := &epSliceList.Items[i]
-			svcName := es.Labels[discoveryv1.LabelServiceName]
-			if svcName != "" {
-				key := es.Namespace + "/" + svcName
-				epSlices[key] = append(epSlices[key], es)
-			}
+	for _, es := range epSlicesList {
+		if es == nil {
+			continue
+		}
+		svcName := es.Labels[discoveryv1.LabelServiceName]
+		if svcName != "" {
+			key := es.Namespace + "/" + svcName
+			epSlices[key] = append(epSlices[key], es)
 		}
 	}
 
-	// Calico CRDs (best effort — tolerate missing CRDs gracefully)
-	rawPools := s.listIPPools(cctx)
-	rawBlocks := s.listIPAMBlocks(cctx)
-	rawAffinities := s.listBlockAffinities(cctx)
-	installInfo := s.readInstallation(cctx)
-	felixCfg := s.readFelixConfig(cctx)
-	bgpCfg := s.readBGPConfig(cctx)
-	bgpPeers := s.listBGPPeers(cctx)
-	calicoPols := s.listCalicoPolicies(cctx)
-
 	ipamSnap, ipLookup := BuildIPAMSnapshot(
-		rawPools, rawBlocks, rawAffinities,
+		cal.rawPools, cal.rawBlocks, cal.rawAffinities,
 		podBriefsByIP, podBriefs,
-		installInfo.BGPEnabled,
+		cal.installInfo.BGPEnabled,
 	)
 
 	// Backfill IPPool & IPAMBlock info into pod briefs
@@ -255,14 +498,35 @@ func (s *Store) Refresh(ctx context.Context) error {
 		}
 	}
 
+	deployVals := make([]appsv1.Deployment, 0, len(deploys))
+	for _, d := range deploys {
+		if d != nil {
+			deployVals = append(deployVals, *d)
+		}
+	}
+	stsVals := make([]appsv1.StatefulSet, 0, len(stss))
+	for _, st := range stss {
+		if st != nil {
+			stsVals = append(stsVals, *st)
+		}
+	}
+	dsVals := make([]appsv1.DaemonSet, 0, len(dss))
+	for _, ds := range dss {
+		if ds != nil {
+			dsVals = append(dsVals, *ds)
+		}
+	}
+	npItems := make([]networkingv1.NetworkPolicy, 0, len(nps))
+	for _, np := range nps {
+		if np != nil {
+			npItems = append(npItems, *np)
+		}
+	}
+
 	s.mu.Lock()
 	now := time.Now()
 	if s.hasInitialSync {
-		var npItems []networkingv1.NetworkPolicy
-		if npList != nil {
-			npItems = npList.Items
-		}
-		s.recordClusterDiffsLocked(now, podsMap, epSlices, npItems, calicoPols)
+		s.recordClusterDiffsLocked(now, podsMap, epSlices, npItems, cal.calicoPols)
 	}
 	s.hasInitialSync = true
 	s.updatedAt = now
@@ -277,35 +541,26 @@ func (s *Store) Refresh(ctx context.Context) error {
 	s.services = svcMap
 	s.serviceByIP = svcByIP
 	s.endpointSlices = epSlices
-	if deployList != nil {
-		s.deployments = deployList.Items
-	}
-	if stsList != nil {
-		s.statefulSets = stsList.Items
-	}
-	if dsList != nil {
-		s.daemonSets = dsList.Items
-	}
+	s.deployments = deployVals
+	s.statefulSets = stsVals
+	s.daemonSets = dsVals
 	s.replicaSetOwners = rsOwners
-	if npList != nil {
-		s.k8sNetPols = npList.Items
-	}
-	s.calicoNetPols = calicoPols
-	s.installInfo = installInfo
-	s.felixConfig = felixCfg
-	s.bgpConfig = bgpCfg
-	s.rawBGPPeers = bgpPeers
+	s.k8sNetPols = npItems
+	s.calicoNetPols = cal.calicoPols
+	s.installInfo = cal.installInfo
+	s.felixConfig = cal.felixCfg
+	s.bgpConfig = cal.bgpCfg
+	s.rawBGPPeers = cal.bgpPeers
 	s.ipamSnapshot = ipamSnap
 	s.ipLookup = ipLookup
-	s.kubeProxyCM = kpMeta
+	s.kubeProxyCM = cal.kpMeta
 	s.mu.Unlock()
-
-	return nil
 }
 
-func (s *Store) readKubeProxyConfigMap(ctx context.Context) kubeProxyConfigMeta {
+func (s *Store) readKubeProxyConfigMap(ctx context.Context, listOpts metav1.ListOptions) kubeProxyConfigMeta {
 	meta := kubeProxyConfigMeta{mode: model.KubeProxyUnknown}
-	cm, err := s.clients.Typed.CoreV1().ConfigMaps("kube-system").Get(ctx, "kube-proxy", metav1.GetOptions{})
+	getOpts := metav1.GetOptions{ResourceVersion: listOpts.ResourceVersion}
+	cm, err := s.clients.Typed.CoreV1().ConfigMaps("kube-system").Get(ctx, "kube-proxy", getOpts)
 	if err != nil {
 		return meta
 	}
@@ -330,8 +585,8 @@ func (s *Store) readKubeProxyConfigMap(ctx context.Context) kubeProxyConfigMeta 
 	return meta
 }
 
-func (s *Store) listIPPools(ctx context.Context) []RawIPPool {
-	list, err := s.clients.Dynamic.Resource(gvrIPPools).List(ctx, metav1.ListOptions{})
+func (s *Store) listIPPools(ctx context.Context, opts metav1.ListOptions) []RawIPPool {
+	list, err := s.clients.Dynamic.Resource(gvrIPPools).List(ctx, opts)
 	if err != nil {
 		return nil
 	}
@@ -342,8 +597,8 @@ func (s *Store) listIPPools(ctx context.Context) []RawIPPool {
 	return out
 }
 
-func (s *Store) listIPAMBlocks(ctx context.Context) []RawIPAMBlock {
-	list, err := s.clients.Dynamic.Resource(gvrIPAMBlocks).List(ctx, metav1.ListOptions{})
+func (s *Store) listIPAMBlocks(ctx context.Context, opts metav1.ListOptions) []RawIPAMBlock {
+	list, err := s.clients.Dynamic.Resource(gvrIPAMBlocks).List(ctx, opts)
 	if err != nil {
 		return nil
 	}
@@ -354,8 +609,8 @@ func (s *Store) listIPAMBlocks(ctx context.Context) []RawIPAMBlock {
 	return out
 }
 
-func (s *Store) listBlockAffinities(ctx context.Context) []RawBlockAffinity {
-	list, err := s.clients.Dynamic.Resource(gvrBlockAffinities).List(ctx, metav1.ListOptions{})
+func (s *Store) listBlockAffinities(ctx context.Context, opts metav1.ListOptions) []RawBlockAffinity {
+	list, err := s.clients.Dynamic.Resource(gvrBlockAffinities).List(ctx, opts)
 	if err != nil {
 		return nil
 	}
@@ -366,18 +621,18 @@ func (s *Store) listBlockAffinities(ctx context.Context) []RawBlockAffinity {
 	return out
 }
 
-func (s *Store) readInstallation(ctx context.Context) CalicoInstallInfo {
+func (s *Store) readInstallation(ctx context.Context, opts metav1.ListOptions) CalicoInstallInfo {
 	def := CalicoInstallInfo{Variant: "Calico", LinuxDataplane: "Iptables", BGPEnabled: true, MTU: 1500}
-	list, err := s.clients.Dynamic.Resource(gvrInstallations).List(ctx, metav1.ListOptions{})
+	list, err := s.clients.Dynamic.Resource(gvrInstallations).List(ctx, opts)
 	if err != nil || len(list.Items) == 0 {
 		return def
 	}
 	return ParseInstallation(&list.Items[0])
 }
 
-func (s *Store) readFelixConfig(ctx context.Context) FelixConfigInfo {
+func (s *Store) readFelixConfig(ctx context.Context, opts metav1.ListOptions) FelixConfigInfo {
 	def := FelixConfigInfo{VXLANVNI: 4096, VXLANPort: 4789}
-	list, err := s.clients.Dynamic.Resource(gvrFelixConfigs).List(ctx, metav1.ListOptions{})
+	list, err := s.clients.Dynamic.Resource(gvrFelixConfigs).List(ctx, opts)
 	if err != nil || len(list.Items) == 0 {
 		return def
 	}
@@ -389,9 +644,9 @@ func (s *Store) readFelixConfig(ctx context.Context) FelixConfigInfo {
 	return ParseFelixConfig(&list.Items[0])
 }
 
-func (s *Store) readBGPConfig(ctx context.Context) BGPConfigInfo {
+func (s *Store) readBGPConfig(ctx context.Context, opts metav1.ListOptions) BGPConfigInfo {
 	def := BGPConfigInfo{ASNumber: 64512, NodeToNodeMesh: true}
-	list, err := s.clients.Dynamic.Resource(gvrBGPConfigs).List(ctx, metav1.ListOptions{})
+	list, err := s.clients.Dynamic.Resource(gvrBGPConfigs).List(ctx, opts)
 	if err != nil || len(list.Items) == 0 {
 		return def
 	}
@@ -403,8 +658,8 @@ func (s *Store) readBGPConfig(ctx context.Context) BGPConfigInfo {
 	return ParseBGPConfig(&list.Items[0])
 }
 
-func (s *Store) listBGPPeers(ctx context.Context) []RawBGPPeer {
-	list, err := s.clients.Dynamic.Resource(gvrBGPPeers).List(ctx, metav1.ListOptions{})
+func (s *Store) listBGPPeers(ctx context.Context, opts metav1.ListOptions) []RawBGPPeer {
+	list, err := s.clients.Dynamic.Resource(gvrBGPPeers).List(ctx, opts)
 	if err != nil {
 		return nil
 	}
@@ -415,14 +670,14 @@ func (s *Store) listBGPPeers(ctx context.Context) []RawBGPPeer {
 	return out
 }
 
-func (s *Store) listCalicoPolicies(ctx context.Context) []RawCalicoPolicy {
+func (s *Store) listCalicoPolicies(ctx context.Context, opts metav1.ListOptions) []RawCalicoPolicy {
 	var out []RawCalicoPolicy
-	if list, err := s.clients.Dynamic.Resource(gvrCalicoNetPols).List(ctx, metav1.ListOptions{}); err == nil {
+	if list, err := s.clients.Dynamic.Resource(gvrCalicoNetPols).List(ctx, opts); err == nil {
 		for i := range list.Items {
 			out = append(out, ParseCalicoPolicy(&list.Items[i], false))
 		}
 	}
-	if list, err := s.clients.Dynamic.Resource(gvrCalicoGlobalNetPols).List(ctx, metav1.ListOptions{}); err == nil {
+	if list, err := s.clients.Dynamic.Resource(gvrCalicoGlobalNetPols).List(ctx, opts); err == nil {
 		for i := range list.Items {
 			out = append(out, ParseCalicoPolicy(&list.Items[i], true))
 		}
@@ -435,6 +690,16 @@ func (s *Store) GetIPAMSnapshot() model.IPAMSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.ipamSnapshot
+}
+
+// VXLANPort returns the configured Calico VXLAN UDP port (default 4789).
+func (s *Store) VXLANPort() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.felixConfig.VXLANPort > 0 {
+		return s.felixConfig.VXLANPort
+	}
+	return 4789
 }
 
 // GetNamespaces returns sorted cluster namespaces.

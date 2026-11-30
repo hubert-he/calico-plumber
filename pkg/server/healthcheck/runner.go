@@ -8,7 +8,9 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,17 +24,32 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 )
 
+const maxFullMeshNodes = 12
+
+type lastActiveSvcRecord struct {
+	checkedAt time.Time
+	status    string
+	summary   string
+}
+
 // Runner orchestrates periodic and on-demand cluster-wide network health checks.
 type Runner struct {
-	namespace  string
-	k8sStore   *k8s.Store
-	flows      *flowstore.Store
-	agents     *agentclient.Client
-	httpClient *http.Client
+	namespace        string
+	defaultMode      string          // passive (default), full, off
+	activeNamespaces map[string]bool // namespaces actively probed in passive mode
+	activeAllNS      bool
+	k8sStore         *k8s.Store
+	flows            *flowstore.Store
+	agents           *agentclient.Client
+	httpClient       *http.Client
 
-	mu       sync.RWMutex
-	latest   *model.GlobalHealthReport
-	onReport func(*model.GlobalHealthReport)
+	mu              sync.RWMutex
+	latest          *model.GlobalHealthReport
+	lastFullCheckAt time.Time
+	onReport        func(*model.GlobalHealthReport)
+
+	activeMu   sync.RWMutex
+	lastActive map[string]lastActiveSvcRecord
 }
 
 // NewRunner constructs a global network health check runner.
@@ -40,12 +57,49 @@ func NewRunner(namespace string, k8sStore *k8s.Store, flows *flowstore.Store, ag
 	if namespace == "" {
 		namespace = "calico-netdiag"
 	}
+	defMode := strings.ToLower(strings.TrimSpace(os.Getenv("HEALTH_CHECK_MODE")))
+	switch defMode {
+	case "full", "passive", "off":
+	default:
+		defMode = "passive"
+	}
+
+	rawNS := strings.TrimSpace(os.Getenv("HEALTH_ACTIVE_NAMESPACES"))
+	if rawNS == "" {
+		rawNS = "kube-system,calico-system,tigera-operator," + namespace
+	}
+	activeNS := make(map[string]bool)
+	activeAll := false
+	if strings.EqualFold(rawNS, "none") {
+		// empty set: zero periodic active Service probes
+	} else if rawNS == "*" || strings.EqualFold(rawNS, "all") {
+		activeAll = true
+	} else {
+		for _, item := range strings.Split(rawNS, ",") {
+			ns := strings.TrimSpace(item)
+			if ns != "" {
+				activeNS[ns] = true
+			}
+		}
+	}
+
 	return &Runner{
-		namespace:  namespace,
-		k8sStore:   k8sStore,
-		flows:      flows,
-		agents:     agents,
-		httpClient: &http.Client{Timeout: 8 * time.Second},
+		namespace:        namespace,
+		defaultMode:      defMode,
+		activeNamespaces: activeNS,
+		activeAllNS:      activeAll,
+		k8sStore:         k8sStore,
+		flows:            flows,
+		agents:           agents,
+		lastActive:       make(map[string]lastActiveSvcRecord),
+		httpClient: &http.Client{
+			Timeout: 8 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        32,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		},
 	}
 }
 
@@ -58,6 +112,10 @@ func (r *Runner) SetOnReport(fn func(*model.GlobalHealthReport)) {
 
 // Start runs an initial check shortly after boot and schedules periodic checks.
 func (r *Runner) Start(ctx context.Context, interval time.Duration) {
+	if r.defaultMode == "off" {
+		log.Printf("[healthcheck] periodic background health check disabled (HEALTH_CHECK_MODE=off)")
+		return
+	}
 	if interval <= 0 {
 		interval = 60 * time.Second
 	}
@@ -67,7 +125,7 @@ func (r *Runner) Start(ctx context.Context, interval time.Duration) {
 			return
 		case <-time.After(4 * time.Second):
 		}
-		if _, err := r.RunNow(ctx); err != nil {
+		if _, err := r.RunWithMode(ctx, r.defaultMode); err != nil {
 			log.Printf("[healthcheck] initial run warning: %v", err)
 		}
 		ticker := time.NewTicker(interval)
@@ -77,7 +135,16 @@ func (r *Runner) Start(ctx context.Context, interval time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if _, err := r.RunNow(ctx); err != nil {
+				// Preserve a manual full active report for 5 minutes so operators inspecting port results don't lose them.
+				if r.defaultMode == "passive" {
+					r.mu.RLock()
+					recentFull := !r.lastFullCheckAt.IsZero() && time.Since(r.lastFullCheckAt) < 5*time.Minute
+					r.mu.RUnlock()
+					if recentFull {
+						continue
+					}
+				}
+				if _, err := r.RunWithMode(ctx, r.defaultMode); err != nil {
 					log.Printf("[healthcheck] periodic run warning: %v", err)
 				}
 			}
@@ -93,7 +160,11 @@ func (r *Runner) Latest(ctx context.Context) (*model.GlobalHealthReport, error) 
 	if rep != nil {
 		return rep, nil
 	}
-	return r.RunNow(ctx)
+	mode := r.defaultMode
+	if mode == "" || mode == "off" {
+		mode = "passive"
+	}
+	return r.RunWithMode(ctx, mode)
 }
 
 type probeTask struct {
@@ -116,8 +187,17 @@ type probeResp struct {
 	} `json:"results"`
 }
 
-// RunNow executes the full 5-dimension cluster network health check immediately.
+// RunNow executes the full active 5-dimension cluster network health check on demand.
 func (r *Runner) RunNow(ctx context.Context) (*model.GlobalHealthReport, error) {
+	return r.RunWithMode(ctx, "full")
+}
+
+// RunWithMode executes the cluster network health check in either "passive" (business-safe) or "full" (active TCP dial) mode.
+func (r *Runner) RunWithMode(ctx context.Context, mode string) (*model.GlobalHealthReport, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "passive" {
+		mode = "full"
+	}
 	start := time.Now()
 	cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -149,11 +229,11 @@ func (r *Runner) RunNow(ctx context.Context) (*model.GlobalHealthReport, error) 
 		podMesh, podNode, podSvc = r.runProbeMatrix(cctx, nodes, probeByNode)
 	}()
 
-	// 2. Run Full Cluster Per-Port Service & Backend Endpoint Audit (preferring Probe Pod source)
+	// 2. Run Cluster Per-Port Service & Backend Endpoint Audit (passive-safe or full active)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		svcAudit = r.auditServiceBackends(cctx, nodes, probeByNode)
+		svcAudit = r.auditServiceBackendsWithMode(cctx, nodes, probeByNode, mode)
 	}()
 
 	// 3. Run Calico Infrastructure Health Checks
@@ -171,6 +251,7 @@ func (r *Runner) RunNow(ctx context.Context) (*model.GlobalHealthReport, error) 
 	report := &model.GlobalHealthReport{
 		CheckedAt:       time.Now(),
 		DurationMs:      time.Since(start).Milliseconds(),
+		CheckMode:       mode,
 		OverallScore:    score,
 		OverallStatus:   status,
 		SummaryHeadline: headline,
@@ -183,6 +264,9 @@ func (r *Runner) RunNow(ctx context.Context) (*model.GlobalHealthReport, error) 
 
 	r.mu.Lock()
 	r.latest = report
+	if mode == "full" {
+		r.lastFullCheckAt = report.CheckedAt
+	}
 	cb := r.onReport
 	r.mu.Unlock()
 
@@ -192,14 +276,75 @@ func (r *Runner) RunNow(ctx context.Context) (*model.GlobalHealthReport, error) 
 	return report, nil
 }
 
+// SelectMeshTargetNodes returns all nodes when len(sortedNodes) <= maxFullNodes ("full"),
+// or an O(N) deterministic Ring + Control-Plane Hub subset when len(sortedNodes) > maxFullNodes ("ring_hub")
+// so a 50-node cluster runs ~220 checks instead of 5,000 while verifying every node bidirectionally.
+func SelectMeshTargetNodes(sortedNodes []*corev1.Node, srcIdx int, maxFullNodes int) ([]*corev1.Node, string) {
+	n := len(sortedNodes)
+	if n == 0 {
+		return nil, "full"
+	}
+	if maxFullNodes <= 0 {
+		maxFullNodes = maxFullMeshNodes
+	}
+	if n <= maxFullNodes {
+		return sortedNodes, "full"
+	}
+
+	cpIdx := 0
+	for i, nd := range sortedNodes {
+		if nd != nil {
+			if _, ok := nd.Labels["node-role.kubernetes.io/control-plane"]; ok {
+				cpIdx = i
+				break
+			}
+			if _, ok := nd.Labels["node-role.kubernetes.io/master"]; ok {
+				cpIdx = i
+				break
+			}
+		}
+	}
+
+	candidates := []int{
+		srcIdx,
+		(srcIdx + 1) % n,
+		(srcIdx - 1 + n) % n,
+		(srcIdx + n/2) % n,
+		cpIdx,
+	}
+	seen := make(map[int]bool, len(candidates))
+	out := make([]*corev1.Node, 0, len(candidates))
+	for _, idx := range candidates {
+		if idx >= 0 && idx < n && !seen[idx] {
+			seen[idx] = true
+			out = append(out, sortedNodes[idx])
+		}
+	}
+	return out, "ring_hub"
+}
+
 func (r *Runner) runProbeMatrix(ctx context.Context, nodes []*corev1.Node, probeByNode map[string]*corev1.Pod) (model.PodMeshHealth, model.PodNodeHealth, model.PodServiceHealth) {
-	nodeNames := make([]string, 0, len(nodes))
-	for _, n := range nodes {
+	sortedNodes := make([]*corev1.Node, len(nodes))
+	copy(sortedNodes, nodes)
+	sort.Slice(sortedNodes, func(i, j int) bool {
+		return sortedNodes[i].Name < sortedNodes[j].Name
+	})
+
+	nodeNames := make([]string, 0, len(sortedNodes))
+	for _, n := range sortedNodes {
 		nodeNames = append(nodeNames, n.Name)
 	}
-	sort.Strings(nodeNames)
 
-	mesh := model.PodMeshHealth{Nodes: nodeNames}
+	samplingMode := "full"
+	if len(sortedNodes) > maxFullMeshNodes {
+		samplingMode = "ring_hub"
+	}
+
+	mesh := model.PodMeshHealth{
+		SamplingMode: samplingMode,
+		TotalNodes:   len(sortedNodes),
+		Nodes:        nodeNames,
+	}
 	pn := model.PodNodeHealth{}
 	ps := model.PodServiceHealth{}
 
@@ -214,17 +359,20 @@ func (r *Runner) runProbeMatrix(ctx context.Context, nodes []*corev1.Node, probe
 
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	probeSem := make(chan struct{}, 10)
 	var crossLatSum, allLatSum, pnLatSum, dnsLatSum float64
 	var crossLatCnt, allLatCnt, pnLatCnt, dnsLatCnt int
 
-	for _, srcNode := range nodes {
+	for srcIdx, srcNode := range sortedNodes {
 		srcProbe := probeByNode[srcNode.Name]
 		if srcProbe == nil {
 			continue
 		}
 
+		targetNodes, _ := SelectMeshTargetNodes(sortedNodes, srcIdx, maxFullMeshNodes)
+
 		var tasks []probeTask
-		for _, dstNode := range nodes {
+		for _, dstNode := range targetNodes {
 			if dstProbe := probeByNode[dstNode.Name]; dstProbe != nil {
 				tasks = append(tasks, probeTask{
 					ID:        "p2p|" + dstNode.Name,
@@ -267,8 +415,14 @@ func (r *Runner) runProbeMatrix(ctx context.Context, nodes []*corev1.Node, probe
 		}
 
 		wg.Add(1)
-		go func(sNode *corev1.Node, sProbe *corev1.Pod, tList []probeTask) {
+		go func(sNode *corev1.Node, sProbe *corev1.Pod, tNodes []*corev1.Node, tList []probeTask) {
 			defer wg.Done()
+			select {
+			case probeSem <- struct{}{}:
+				defer func() { <-probeSem }()
+			case <-ctx.Done():
+				return
+			}
 			resp, err := r.callProbePod(ctx, sProbe.Status.PodIP, tList)
 			if err != nil {
 				return
@@ -291,7 +445,7 @@ func (r *Runner) runProbeMatrix(ctx context.Context, nodes []*corev1.Node, probe
 			mu.Lock()
 			defer mu.Unlock()
 
-			for _, dNode := range nodes {
+			for _, dNode := range tNodes {
 				if dProbe := probeByNode[dNode.Name]; dProbe != nil {
 					rItem := resMap["p2p|"+dNode.Name]
 					sameNode := sNode.Name == dNode.Name
@@ -412,7 +566,7 @@ func (r *Runner) runProbeMatrix(ctx context.Context, nodes []*corev1.Node, probe
 					ps.HealthyChecks++
 				}
 			}
-		}(srcNode, srcProbe, tasks)
+		}(srcNode, srcProbe, targetNodes, tasks)
 	}
 
 	wg.Wait()
@@ -557,16 +711,128 @@ func resolveEndpointSlicePort(sp corev1.ServicePort, svcPortCount int, sl *disco
 	return int(sp.Port), proto
 }
 
-func (r *Runner) auditServiceBackends(ctx context.Context, nodes []*corev1.Node, probeByNode map[string]*corev1.Pod) model.ServiceBackendSummary {
+func (r *Runner) setLastActive(key string, rec lastActiveSvcRecord) {
+	r.activeMu.Lock()
+	if r.lastActive == nil {
+		r.lastActive = make(map[string]lastActiveSvcRecord)
+	}
+	r.lastActive[key] = rec
+	r.activeMu.Unlock()
+}
+
+func (r *Runner) getLastActive(key string) (lastActiveSvcRecord, bool) {
+	r.activeMu.RLock()
+	defer r.activeMu.RUnlock()
+	if r.lastActive == nil {
+		return lastActiveSvcRecord{}, false
+	}
+	rec, ok := r.lastActive[key]
+	return rec, ok
+}
+
+func isServiceHealthIgnored(svc *corev1.Service) bool {
+	if svc == nil || svc.Annotations == nil {
+		return false
+	}
+	v := strings.ToLower(strings.TrimSpace(svc.Annotations["calico-plumber.io/ignore-healthcheck"]))
+	return v == "true" || v == "1" || v == "yes"
+}
+
+// isOptionalCompatibilityPort identifies K8s historical compatibility ports (such as kubelet 10255/http-metrics and 4194/cadvisor)
+// or user-annotated optional ports (calico-plumber.io/optional-ports: "10255,4194").
+func isOptionalCompatibilityPort(svc *corev1.Service, sp corev1.ServicePort) bool {
+	if svc == nil {
+		return false
+	}
+	isKubelet := (svc.Namespace == "kube-system" && svc.Name == "kubelet") ||
+		svc.Labels["k8s-app"] == "kubelet" ||
+		svc.Labels["app.kubernetes.io/name"] == "kubelet"
+	if isKubelet {
+		if sp.Port == 10255 || sp.Port == 4194 || sp.Name == "http-metrics" || sp.Name == "cadvisor" {
+			return true
+		}
+	}
+	if svc.Annotations != nil {
+		raw := strings.TrimSpace(svc.Annotations["calico-plumber.io/optional-ports"])
+		if raw != "" {
+			portNum := strconv.Itoa(int(sp.Port))
+			for _, tok := range strings.Split(raw, ",") {
+				t := strings.TrimSpace(tok)
+				if t != "" && (t == portNum || strings.EqualFold(t, sp.Name)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func formatLastActiveSummary(d model.ServiceHealthDetail) string {
+	switch d.Status {
+	case "broken", "degraded":
+		var refusedPorts, timeoutPorts, otherItems []string
+		for _, pc := range d.PortChecks {
+			if pc.Status != "broken" && pc.Status != "degraded" {
+				continue
+			}
+			pStr := strconv.Itoa(pc.ServicePort)
+			switch pc.FailureKind {
+			case "connection_refused":
+				refusedPorts = append(refusedPorts, pStr)
+			case "timeout":
+				timeoutPorts = append(timeoutPorts, pStr)
+			default:
+				otherItems = append(otherItems, fmt.Sprintf("%s %s", pStr, pc.ShortOutcome))
+			}
+		}
+		var parts []string
+		if len(refusedPorts) > 0 {
+			parts = append(parts, fmt.Sprintf("%s 实测被拒绝", strings.Join(refusedPorts, "、")))
+		}
+		if len(timeoutPorts) > 0 {
+			parts = append(parts, fmt.Sprintf("%s 实测超时", strings.Join(timeoutPorts, "、")))
+		}
+		if len(otherItems) > 0 {
+			parts = append(parts, strings.Join(otherItems, "、"))
+		}
+		if len(parts) > 0 {
+			return "上次 " + strings.Join(parts, "；")
+		}
+		return "上次实测异常"
+	default:
+		return "上次实测端口通过"
+	}
+}
+
+func (r *Runner) shouldActiveProbeService(svc *corev1.Service, mode string) bool {
+	if isServiceHealthIgnored(svc) {
+		return false
+	}
+	if mode != "passive" || r.activeAllNS {
+		return true
+	}
+	if r.activeNamespaces != nil && r.activeNamespaces[svc.Namespace] {
+		return true
+	}
+	// Core kubernetes apiserver VIP in default namespace when kube-system is enabled
+	if svc.Namespace == "default" && svc.Name == "kubernetes" && r.activeNamespaces != nil && r.activeNamespaces["kube-system"] {
+		return true
+	}
+	return false
+}
+
+func (r *Runner) auditServiceBackendsWithMode(ctx context.Context, nodes []*corev1.Node, probeByNode map[string]*corev1.Pod, mode string) model.ServiceBackendSummary {
 	svcs, epMap := r.k8sStore.ListAllServices()
 
 	// Pick preferred Probe Pod (prefer worker node so Service traffic tests realistic worker path)
 	var chosenProbe *corev1.Pod
 	var fallbackNode string
+	readyNodesCount := 0
 	for _, n := range nodes {
 		if !k8s.IsNodeReady(n) {
 			continue
 		}
+		readyNodesCount++
 		isCP := false
 		if _, ok := n.Labels["node-role.kubernetes.io/control-plane"]; ok {
 			isCP = true
@@ -595,7 +861,7 @@ func (r *Runner) auditServiceBackends(ctx context.Context, nodes []*corev1.Node,
 		probeSourceLabel = "无可用探针来源"
 	}
 
-	return r.evaluateServicesPerPort(ctx, svcs, epMap, probeSourceLabel, probeSourcePod, probeSourceNode, func(targets []agentclient.HostTCPTarget) map[string]agentclient.HostTCPResult {
+	sum := r.evaluateServicesPerPortWithMode(ctx, svcs, epMap, probeSourceLabel, probeSourcePod, probeSourceNode, mode, func(targets []agentclient.HostTCPTarget) map[string]agentclient.HostTCPResult {
 		if len(targets) == 0 {
 			return map[string]agentclient.HostTCPResult{}
 		}
@@ -615,26 +881,195 @@ func (r *Runner) auditServiceBackends(ctx context.Context, nodes []*corev1.Node,
 		}
 		return out
 	})
+
+	testedAny := 0
+	for _, s := range sum.Services {
+		if s.TestedPorts > 0 {
+			testedAny++
+		}
+	}
+	sum.TotalReadyNodes = readyNodesCount
+	sum.ProbeSourceNode = probeSourceNode
+	sum.ProbeSourcePod = probeSourcePod
+	if testedAny > 0 && probeSourceNode != "" {
+		sum.ProbeSourceNodes = 1
+		sum.SourceCoverageNote = fmt.Sprintf("本轮 Service 拨测来源覆盖 %d/%d 节点（%s）", 1, readyNodesCount, probeSourceNode)
+	} else {
+		sum.ProbeSourceNodes = 0
+		sum.SourceCoverageNote = fmt.Sprintf("本轮未执行主动端口拨测（就绪节点 %d 个）", readyNodesCount)
+	}
+	return sum
 }
 
-// evaluateServicesPerPort is separated from network transport for deterministic unit testing.
+// RecheckService actively probes a single Service on demand (optionally from a specified sourceNode)
+// and updates the cached GlobalHealthReport + Incident store without scanning all other cluster Services.
+func (r *Runner) RecheckService(ctx context.Context, namespace, name, sourceNode string) (*model.GlobalHealthReport, error) {
+	base, err := r.Latest(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	svcs, epMap := r.k8sStore.ListAllServices()
+	var targetSvc *corev1.Service
+	for _, s := range svcs {
+		if s.Namespace == namespace && s.Name == name {
+			targetSvc = s
+			break
+		}
+	}
+	if targetSvc == nil {
+		return nil, fmt.Errorf("service %s/%s not found", namespace, name)
+	}
+
+	nodes := r.k8sStore.ListNodes()
+	probePods := r.k8sStore.ListComponentPods(r.namespace, "app.kubernetes.io/component", "probe")
+	probeByNode := make(map[string]*corev1.Pod)
+	for _, p := range probePods {
+		if p.Status.PodIP != "" && p.Spec.NodeName != "" && p.Status.Phase == corev1.PodRunning {
+			probeByNode[p.Spec.NodeName] = p
+		}
+	}
+
+	var chosenProbe *corev1.Pod
+	var fallbackNode string
+	if sourceNode != "" {
+		chosenProbe = probeByNode[sourceNode]
+		fallbackNode = sourceNode
+	} else {
+		for _, n := range nodes {
+			if !k8s.IsNodeReady(n) {
+				continue
+			}
+			isCP := false
+			if _, ok := n.Labels["node-role.kubernetes.io/control-plane"]; ok {
+				isCP = true
+			}
+			if p := probeByNode[n.Name]; p != nil && (chosenProbe == nil || !isCP) {
+				chosenProbe = p
+			}
+			if fallbackNode == "" || !isCP {
+				fallbackNode = n.Name
+			}
+		}
+	}
+
+	probeSourceLabel := ""
+	probeSourcePod := ""
+	probeSourceNode := ""
+	if chosenProbe != nil {
+		probeSourcePod = chosenProbe.Namespace + "/" + chosenProbe.Name
+		probeSourceNode = chosenProbe.Spec.NodeName
+		probeSourceLabel = fmt.Sprintf("探针 Pod %s (%s)", chosenProbe.Name, chosenProbe.Spec.NodeName)
+	} else if fallbackNode != "" {
+		probeSourceNode = fallbackNode
+		probeSourceLabel = fmt.Sprintf("节点 Agent (%s hostNetns)", fallbackNode)
+	} else {
+		probeSourceLabel = "无可用探针来源"
+	}
+
+	singleSum := r.evaluateServicesPerPortWithMode(
+		cctx,
+		[]*corev1.Service{targetSvc},
+		epMap,
+		probeSourceLabel, probeSourcePod, probeSourceNode,
+		"full",
+		func(targets []agentclient.HostTCPTarget) map[string]agentclient.HostTCPResult {
+			if len(targets) == 0 {
+				return map[string]agentclient.HostTCPResult{}
+			}
+			if chosenProbe != nil {
+				if res, err := r.callProbePodChunked(cctx, chosenProbe.Status.PodIP, targets, 1200); err == nil && len(res) > 0 {
+					return res
+				}
+			}
+			out := make(map[string]agentclient.HostTCPResult, len(targets))
+			if fallbackNode != "" {
+				if results, err := r.agents.HostTCPCheck(cctx, fallbackNode, 1200, targets); err == nil {
+					for _, res := range results {
+						out[res.ID] = res
+					}
+				}
+			}
+			return out
+		},
+	)
+	if len(singleSum.Services) == 0 {
+		return base, nil
+	}
+	updatedItem := singleSum.Services[0]
+
+	// Clone and splice into latest report
+	r.mu.Lock()
+	rep := *base
+	newSvcs := make([]model.ServiceHealthDetail, len(rep.ServiceBackends.Services))
+	copy(newSvcs, rep.ServiceBackends.Services)
+	replaced := false
+	for i := range newSvcs {
+		if newSvcs[i].Namespace == namespace && newSvcs[i].Name == name {
+			newSvcs[i] = updatedItem
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		newSvcs = append(newSvcs, updatedItem)
+	}
+	rep.ServiceBackends.Services = newSvcs
+	recomputeServiceSummaryCounts(&rep.ServiceBackends)
+	rep.OverallScore, rep.OverallStatus = computeOverallScoreAndStatus(rep.PodToPod, rep.PodToNode, rep.PodToService, rep.ServiceBackends, rep.Infrastructure)
+	rep.SummaryHeadline = buildSummaryHeadline(len(nodes), rep.PodToPod, rep.ServiceBackends)
+	rep.CheckedAt = time.Now()
+	r.latest = &rep
+	cb := r.onReport
+	r.mu.Unlock()
+
+	if cb != nil {
+		// Pass single-Service active report so Incident store updates only this actively verified Service!
+		cb(&model.GlobalHealthReport{
+			CheckedAt:       rep.CheckedAt,
+			CheckMode:       "single_recheck",
+			ServiceBackends: singleSum,
+		})
+	}
+	return &rep, nil
+}
+
+// evaluateServicesPerPort is separated from network transport for deterministic unit testing (full active mode).
 func (r *Runner) evaluateServicesPerPort(
+	ctx context.Context,
+	svcs []*corev1.Service,
+	epMap map[string][]*discoveryv1.EndpointSlice,
+	probeSourceLabel, probeSourcePod, probeSourceNode string,
+	runTCPBatch func([]agentclient.HostTCPTarget) map[string]agentclient.HostTCPResult,
+) model.ServiceBackendSummary {
+	return r.evaluateServicesPerPortWithMode(ctx, svcs, epMap, probeSourceLabel, probeSourcePod, probeSourceNode, "full", runTCPBatch)
+}
+
+func (r *Runner) evaluateServicesPerPortWithMode(
 	_ context.Context,
 	svcs []*corev1.Service,
 	epMap map[string][]*discoveryv1.EndpointSlice,
 	probeSourceLabel, probeSourcePod, probeSourceNode string,
+	mode string,
 	runTCPBatch func([]agentclient.HostTCPTarget) map[string]agentclient.HostTCPResult,
 ) model.ServiceBackendSummary {
 	const maxTCPTargetsBudget = 600
 	sum := model.ServiceBackendSummary{TotalServices: len(svcs)}
 
 	type portBuild struct {
-		ph            model.ServicePortHealth
-		cipTargetID   string
-		backendTarget []string
-		budgetCapped  bool
+		ph             model.ServicePortHealth
+		cipTargetID    string
+		backendTarget  []string
+		budgetCapped   bool
+		passiveSkipped bool
+		optionalCompat bool
+		ignoredByAnno  bool
 	}
 	type svcBuild struct {
+		svc    *corev1.Service
 		detail model.ServiceHealthDetail
 		ports  []*portBuild
 	}
@@ -655,6 +1090,7 @@ func (r *Runner) evaluateServicesPerPort(
 		}
 
 		sb := &svcBuild{
+			svc: svc,
 			detail: model.ServiceHealthDetail{
 				Namespace:       svc.Namespace,
 				Name:            svc.Name,
@@ -705,6 +1141,19 @@ func (r *Runner) evaluateServicesPerPort(
 
 			isTCP := strings.EqualFold(proto, "TCP") && sp.Port > 0
 			isHeadless := svc.Spec.ClusterIP == "" || svc.Spec.ClusterIP == "None"
+			pb.optionalCompat = isOptionalCompatibilityPort(svc, sp)
+			pb.ignoredByAnno = isServiceHealthIgnored(svc)
+			allowActive := r.shouldActiveProbeService(svc, mode)
+			if isTCP && !allowActive {
+				pb.passiveSkipped = true
+				if pb.ignoredByAnno {
+					pb.ph.ProbeSource = "已通过注解忽略主动拨测"
+				} else {
+					pb.ph.ProbeSource = "被动巡检（EndpointSlice 就绪核对，未发包）"
+				}
+				pb.ph.ProbeSourcePod = ""
+				pb.ph.ProbeSourceNode = ""
+			}
 
 			// Collect backend endpoints for this specific Service port
 			seenEP := make(map[string]bool)
@@ -747,7 +1196,7 @@ func (r *Runner) evaluateServicesPerPort(
 						}
 						pb.ph.Backends = append(pb.ph.Backends, be)
 						tid := ""
-						if isTCP && epPort > 0 {
+						if isTCP && epPort > 0 && allowActive {
 							if len(tcpTargets) < maxTCPTargetsBudget {
 								tid = fmt.Sprintf("ep|%s|%d|%s", key, pIdx, ek)
 								tcpTargets = append(tcpTargets, agentclient.HostTCPTarget{
@@ -764,10 +1213,10 @@ func (r *Runner) evaluateServicesPerPort(
 			}
 			pb.ph.ResolvedTargetPort = resolvedTargetPort
 
-			// Enqueue ClusterIP:ServicePort TCP check for every TCP port
+			// Enqueue ClusterIP:ServicePort TCP check for every TCP port (when active probing is enabled for this Service)
 			if isHeadless {
 				pb.ph.ClusterIPState = "headless"
-			} else if !isTCP {
+			} else if !isTCP || !allowActive {
 				pb.ph.ClusterIPState = "untested"
 			} else if len(pb.ph.Backends) == 0 {
 				pb.ph.ClusterIPState = "untested"
@@ -914,6 +1363,26 @@ func (r *Runner) evaluateServicesPerPort(
 				ph.FailureSummary = fmt.Sprintf("未测（%s 协议）", ph.Protocol)
 				ph.Diagnosis = fmt.Sprintf("端口 %d/%s 存在 %d 个后端（%s 端口未测）", ph.ServicePort, ph.Protocol, ph.TotalBackends, ph.Protocol)
 				ph.RecommendedAction = "trace_normal"
+			} else if pb.passiveSkipped {
+				allNoEndpoints = false
+				ph.ProbeState = "untested"
+				if ph.ReadyBackends < ph.TotalBackends {
+					ph.Status = "degraded"
+					ph.ShortOutcome = "降级"
+					ph.FailureKind = "not_ready_backends"
+					ph.FailureSummary = fmt.Sprintf("部分后端未就绪（Ready %d/%d，被动巡检未拨测）", ph.ReadyBackends, ph.TotalBackends)
+					ph.Diagnosis = fmt.Sprintf("部分后端未就绪：Ready %d/%d（定时被动巡检跳过主动建连）", ph.ReadyBackends, ph.TotalBackends)
+					ph.RecommendedAction = "check_port_listening"
+					hasDegradedPort = true
+				} else {
+					ph.UntestedReason = "定时被动巡检默认跳过业务端口建连；点击「全量主动拨测」可按需实测"
+					ph.Status = "untested"
+					ph.ShortOutcome = "被动就绪"
+					ph.FailureKind = "passive_skipped"
+					ph.FailureSummary = fmt.Sprintf("后端就绪 %d/%d（未主动拨测）", ph.ReadyBackends, ph.TotalBackends)
+					ph.Diagnosis = fmt.Sprintf("端口 %d/%s 全部 %d 个后端 Ready（定时被动巡检不主动连接业务端口）", ph.ServicePort, ph.Protocol, ph.TotalBackends)
+					ph.RecommendedAction = "trace_normal"
+				}
 			} else if pb.budgetCapped && ph.TestedBackends == 0 && ph.ClusterIPState == "untested" {
 				allNoEndpoints = false
 				ph.ProbeState = "untested"
@@ -986,39 +1455,73 @@ func (r *Runner) evaluateServicesPerPort(
 			}
 
 			d.PortChecks = append(d.PortChecks, *ph)
-			portTag := fmt.Sprintf("%d/%s", ph.ServicePort, ph.Protocol)
-			if ph.ServicePort == 0 {
+		}
+
+		// Promote known K8s historical compatibility / user-optional ports (e.g. kubelet 10255 & 4194 returning TCP RST)
+		// to "expected_closed" ONLY when at least one required core port on the same Service is actively verified healthy.
+		if hasHealthyPort {
+			for i := range d.PortChecks {
+				if i < len(sb.ports) && sb.ports[i].optionalCompat &&
+					d.PortChecks[i].Status == "broken" && d.PortChecks[i].FailureKind == "connection_refused" {
+					d.PortChecks[i].Status = "expected_closed"
+					d.PortChecks[i].ShortOutcome = "默认关闭"
+					d.PortChecks[i].FailureKind = "expected_closed"
+					d.PortChecks[i].FailureSummary = "默认关闭（收到 TCP RST，历史兼容端口未监听属正常安全基线）"
+					d.PortChecks[i].Diagnosis = fmt.Sprintf("端口 %d/%s 收到 TCP RST（现代 K8s 默认关闭该历史兼容端口，核心端口已实测连通）", d.PortChecks[i].ServicePort, d.PortChecks[i].Protocol)
+					d.PortChecks[i].RecommendedAction = "trace_normal"
+				}
+			}
+		}
+
+		// Recompute rollup flags & per-port verdict strings after compatibility-port promotion
+		hasBrokenPort = false
+		hasDegradedPort = false
+		portVerdicts = portVerdicts[:0]
+		for _, pc := range d.PortChecks {
+			portTag := fmt.Sprintf("%d/%s", pc.ServicePort, pc.Protocol)
+			if pc.ServicePort == 0 {
 				portTag = "无端口"
 			}
-			switch ph.Status {
+			switch pc.Status {
 			case "broken":
-				portVerdicts = append(portVerdicts, fmt.Sprintf("%s %s", portTag, ph.ShortOutcome))
+				hasBrokenPort = true
+				portVerdicts = append(portVerdicts, fmt.Sprintf("%s %s", portTag, pc.ShortOutcome))
 			case "degraded":
-				portVerdicts = append(portVerdicts, fmt.Sprintf("%s 降级（%s）", portTag, ph.FailureSummary))
+				hasDegradedPort = true
+				portVerdicts = append(portVerdicts, fmt.Sprintf("%s 降级（%s）", portTag, pc.FailureSummary))
+			case "expected_closed":
+				portVerdicts = append(portVerdicts, fmt.Sprintf("%s 默认关闭(兼容)", portTag))
 			case "untested":
-				portVerdicts = append(portVerdicts, fmt.Sprintf("%s 未测", portTag))
+				if pc.FailureKind == "passive_skipped" {
+					portVerdicts = append(portVerdicts, fmt.Sprintf("%s 后端就绪(未拨测)", portTag))
+				} else {
+					portVerdicts = append(portVerdicts, fmt.Sprintf("%s 未测", portTag))
+				}
 			case "healthy":
-				portVerdicts = append(portVerdicts, fmt.Sprintf("%s 通（%d/%d）", portTag, ph.ReachableBackends, ph.TestedBackends))
+				portVerdicts = append(portVerdicts, fmt.Sprintf("%s 通（%d/%d）", portTag, pc.ReachableBackends, pc.TestedBackends))
 			}
 		}
 
 		// Compute explicit port coverage & outcome summary (never hide port differences behind a single rollup status)
 		d.PortSummary, d.StatusLabel, d.TotalPorts, d.TestedPorts, d.HealthyPorts, d.FailedPorts, d.DegradedPorts, d.UntestedPorts = BuildServicePortSummary(d.PortChecks)
 
-		// Service-level rollup
+		svcKey := d.Namespace + "/" + d.Name
+		nowEval := time.Now()
+
+		// Service-level rollup & 6-bucket mutually-exclusive HealthCategory
 		switch {
 		case allNoEndpoints || d.TotalBackends == 0:
 			d.Status = "no-endpoints"
+			d.HealthCategory = "no-endpoints"
 			d.StatusLabel = "无后端"
 			if d.PortSummary == "" {
 				d.PortSummary = fmt.Sprintf("%d 个端口无后端", len(d.PortChecks))
 			}
 			d.Diagnosis = "Selector 未匹配到任何后端 Pod 或 EndpointSlice 为空"
 			d.RecommendedAction = "inspect_empty_backends"
-			sum.NoEndpointSvcs++
 		case hasBrokenPort:
 			d.Status = "broken"
-			// Pick the highest-priority recommended action from broken port
+			d.HealthCategory = "broken"
 			d.RecommendedAction = "check_port_listening"
 			for _, pc := range d.PortChecks {
 				if pc.Status == "broken" {
@@ -1031,39 +1534,78 @@ func (r *Runner) evaluateServicesPerPort(
 			} else {
 				d.Diagnosis = strings.Join(portVerdicts, "；")
 			}
-			sum.BrokenServices++
 		case hasDegradedPort:
 			d.Status = "degraded"
+			d.HealthCategory = "degraded"
 			d.RecommendedAction = "check_port_listening"
 			if len(d.PortChecks) == 1 {
 				d.Diagnosis = d.PortChecks[0].Diagnosis
 			} else {
 				d.Diagnosis = strings.Join(portVerdicts, "；")
 			}
-			sum.DegradedServices++
 		case allUntested && !hasHealthyPort:
 			d.Status = "healthy"
+			d.HealthCategory = "passive_ready"
 			d.RecommendedAction = "trace_normal"
 			d.Diagnosis = strings.Join(portVerdicts, "；")
-			sum.HealthyServices++
+		case d.UntestedPorts > 0:
+			d.Status = "healthy"
+			d.HealthCategory = "partial_untested"
+			d.RecommendedAction = "compare_policy_sources"
+			d.Diagnosis = strings.Join(portVerdicts, "；")
 		default:
 			d.Status = "healthy"
+			d.HealthCategory = "verified_healthy"
 			d.RecommendedAction = "compare_policy_sources"
 			if len(d.PortChecks) == 1 {
 				d.Diagnosis = d.PortChecks[0].Diagnosis
 			} else {
 				d.Diagnosis = strings.Join(portVerdicts, "；")
 			}
-			sum.HealthyServices++
+		}
+
+		// Record or attach last active probe outcome so passive patrol never erases prior active failure memory
+		if d.TestedPorts > 0 {
+			rec := lastActiveSvcRecord{
+				checkedAt: nowEval,
+				status:    d.Status,
+				summary:   formatLastActiveSummary(*d),
+			}
+			r.setLastActive(svcKey, rec)
+		} else if prev, ok := r.getLastActive(svcKey); ok {
+			ts := prev.checkedAt
+			d.LastActiveCheckedAt = &ts
+			d.LastActiveStatus = prev.status
+			d.LastActiveSummary = prev.summary
 		}
 
 		sum.Services = append(sum.Services, *d)
 	}
 
-	// Sort broken/degraded services to the top
-	order := map[string]int{"broken": 0, "degraded": 1, "no-endpoints": 2, "healthy": 3}
+	recomputeServiceSummaryCounts(&sum)
+
+	// Sort broken/degraded first, then passive_ready services that failed last active probe, then no-endpoints, then healthy
+	svcSortRank := func(s model.ServiceHealthDetail) int {
+		switch s.HealthCategory {
+		case "broken":
+			return 0
+		case "degraded":
+			return 1
+		case "passive_ready":
+			if s.LastActiveStatus == "broken" || s.LastActiveStatus == "degraded" {
+				return 2
+			}
+			return 5
+		case "no-endpoints":
+			return 3
+		case "partial_untested":
+			return 4
+		default:
+			return 6
+		}
+	}
 	sort.Slice(sum.Services, func(i, j int) bool {
-		oi, oj := order[sum.Services[i].Status], order[sum.Services[j].Status]
+		oi, oj := svcSortRank(sum.Services[i]), svcSortRank(sum.Services[j])
 		if oi != oj {
 			return oi < oj
 		}
@@ -1071,6 +1613,36 @@ func (r *Runner) evaluateServicesPerPort(
 	})
 
 	return sum
+}
+
+func recomputeServiceSummaryCounts(sum *model.ServiceBackendSummary) {
+	sum.TotalServices = len(sum.Services)
+	sum.HealthyServices = 0
+	sum.VerifiedHealthyServices = 0
+	sum.PartialUntestedServices = 0
+	sum.PassiveReadyServices = 0
+	sum.BrokenServices = 0
+	sum.DegradedServices = 0
+	sum.NoEndpointSvcs = 0
+	for _, s := range sum.Services {
+		switch s.HealthCategory {
+		case "no-endpoints":
+			sum.NoEndpointSvcs++
+		case "broken":
+			sum.BrokenServices++
+		case "degraded":
+			sum.DegradedServices++
+		case "passive_ready":
+			sum.HealthyServices++
+			sum.PassiveReadyServices++
+		case "partial_untested":
+			sum.HealthyServices++
+			sum.PartialUntestedServices++
+		default:
+			sum.HealthyServices++
+			sum.VerifiedHealthyServices++
+		}
+	}
 }
 
 func (r *Runner) auditInfrastructure(nodes []*corev1.Node) model.InfraHealthSummary {
@@ -1200,23 +1772,39 @@ func buildSummaryHeadline(nodeCount int, mesh model.PodMeshHealth, svc model.Ser
 		meshPart = fmt.Sprintf("%d 个节点探针在线", nodeCount)
 	}
 
-	svcPart := fmt.Sprintf("%d 个 Service 全部正常", svc.TotalServices)
-	if svc.BrokenServices > 0 || svc.DegradedServices > 0 || svc.NoEndpointSvcs > 0 {
-		svcPart = fmt.Sprintf("%d 个 Service 中，%d 个探测失败、%d 个降级、%d 个无后端",
-			svc.TotalServices, svc.BrokenServices, svc.DegradedServices, svc.NoEndpointSvcs)
+	var buckets []string
+	buckets = append(buckets, fmt.Sprintf("%d 个端口全通", svc.VerifiedHealthyServices))
+	if svc.PartialUntestedServices > 0 {
+		buckets = append(buckets, fmt.Sprintf("%d 个部分未测", svc.PartialUntestedServices))
 	}
+	if svc.BrokenServices > 0 {
+		buckets = append(buckets, fmt.Sprintf("%d 个探测失败", svc.BrokenServices))
+	}
+	if svc.DegradedServices > 0 {
+		buckets = append(buckets, fmt.Sprintf("%d 个降级", svc.DegradedServices))
+	}
+	if svc.PassiveReadyServices > 0 {
+		buckets = append(buckets, fmt.Sprintf("%d 个仅确认后端就绪", svc.PassiveReadyServices))
+	}
+	if svc.NoEndpointSvcs > 0 {
+		buckets = append(buckets, fmt.Sprintf("%d 个无后端", svc.NoEndpointSvcs))
+	}
+	svcPart := fmt.Sprintf("%d 个服务：%s", svc.TotalServices, strings.Join(buckets, "，"))
 
 	return model.HealthSummaryHeadline{
-		NodeCount:          nodeCount,
-		CrossNodeHealthy:   mesh.CrossNodeHealthy,
-		CrossNodeTotal:     mesh.CrossNodeTotal,
-		CrossNodeConnected: crossOK,
-		TotalServices:      svc.TotalServices,
-		BrokenServices:     svc.BrokenServices,
-		DegradedServices:   svc.DegradedServices,
-		NoEndpointServices: svc.NoEndpointSvcs,
-		NeedsAttention:     !crossOK || svc.BrokenServices > 0 || svc.DegradedServices > 0,
-		HeadlineText:       meshPart + "。" + svcPart + "。",
+		NodeCount:               nodeCount,
+		CrossNodeHealthy:        mesh.CrossNodeHealthy,
+		CrossNodeTotal:          mesh.CrossNodeTotal,
+		CrossNodeConnected:      crossOK,
+		TotalServices:           svc.TotalServices,
+		VerifiedHealthyServices: svc.VerifiedHealthyServices,
+		PartialUntestedServices: svc.PartialUntestedServices,
+		PassiveReadyServices:    svc.PassiveReadyServices,
+		BrokenServices:          svc.BrokenServices,
+		DegradedServices:        svc.DegradedServices,
+		NoEndpointServices:      svc.NoEndpointSvcs,
+		NeedsAttention:          !crossOK || svc.BrokenServices > 0 || svc.DegradedServices > 0,
+		HeadlineText:            meshPart + "。" + svcPart + "。",
 	}
 }
 
@@ -1295,8 +1883,8 @@ func BuildServicePortSummary(portChecks []model.ServicePortHealth) (summary, sta
 		return "未声明端口", "无后端", 0, 0, 0, 0, 0, 0
 	}
 
-	var refused, timedOut, otherFail, noEp int
-	var healthyTCP, untestedUDP, untestedOther int
+	var refused, timedOut, otherFail, noEp, expectedClosed int
+	var healthyTCP, untestedUDP, passiveReady, untestedOther int
 	for _, pc := range portChecks {
 		proto := strings.ToUpper(pc.Protocol)
 		switch pc.Status {
@@ -1306,6 +1894,9 @@ func BuildServicePortSummary(portChecks []model.ServicePortHealth) (summary, sta
 			if proto == "TCP" {
 				healthyTCP++
 			}
+		case "expected_closed":
+			tested++
+			expectedClosed++
 		case "broken":
 			tested++
 			failed++
@@ -1327,6 +1918,8 @@ func BuildServicePortSummary(portChecks []model.ServicePortHealth) (summary, sta
 			untested++
 			if proto == "UDP" {
 				untestedUDP++
+			} else if pc.FailureKind == "passive_skipped" {
+				passiveReady++
 			} else {
 				untestedOther++
 			}
@@ -1337,7 +1930,22 @@ func BuildServicePortSummary(portChecks []model.ServicePortHealth) (summary, sta
 		return fmt.Sprintf("%d 个端口无后端", total), "无后端", total, tested, healthy, failed, degraded, untested
 	}
 
-	// Pure healthy + untested coverage case (e.g. kube-dns: 2 TCP ok, 1 UDP untested)
+	// Healthy core port(s) + expected-closed K8s compatibility port(s) (e.g. kube-system/kubelet: 10250 OK, 10255/4194 closed)
+	if failed == 0 && degraded == 0 && expectedClosed > 0 && healthy > 0 {
+		parts := []string{
+			fmt.Sprintf("%d 个核心端口通过", healthy),
+			fmt.Sprintf("%d 个历史兼容端口默认关闭", expectedClosed),
+		}
+		if untestedUDP > 0 {
+			parts = append(parts, fmt.Sprintf("%d 个 UDP 端口未测", untestedUDP))
+		}
+		if untestedOther > 0 {
+			parts = append(parts, fmt.Sprintf("%d 个端口未测", untestedOther))
+		}
+		return strings.Join(parts, "，"), "主端口正常", total, tested, healthy, failed, degraded, untested
+	}
+
+	// Pure healthy + untested coverage case (e.g. kube-dns: 2 TCP ok, 1 UDP untested, or passive-ready business Service)
 	if failed == 0 && degraded == 0 && untested > 0 {
 		var parts []string
 		if healthy > 0 {
@@ -1346,6 +1954,9 @@ func BuildServicePortSummary(portChecks []model.ServicePortHealth) (summary, sta
 			} else {
 				parts = append(parts, fmt.Sprintf("%d 个端口通过", healthy))
 			}
+		}
+		if passiveReady > 0 {
+			parts = append(parts, fmt.Sprintf("本轮后端 Ready（%d 个端口未拨测）", passiveReady))
 		}
 		if untestedUDP > 0 {
 			parts = append(parts, fmt.Sprintf("%d 个 UDP 端口未测", untestedUDP))
@@ -1358,7 +1969,11 @@ func BuildServicePortSummary(portChecks []model.ServicePortHealth) (summary, sta
 		}
 		lbl := "部分未测"
 		if healthy == 0 {
-			lbl = "未测"
+			if passiveReady > 0 && untestedOther == 0 {
+				lbl = "仅后端就绪"
+			} else {
+				lbl = "未测"
+			}
 		}
 		return strings.Join(parts, "，"), lbl, total, tested, healthy, failed, degraded, untested
 	}

@@ -6,8 +6,9 @@ import "time"
 type GlobalHealthReport struct {
 	CheckedAt          time.Time              `json:"checkedAt"`
 	DurationMs         int64                  `json:"durationMs"`
-	OverallScore       int                    `json:"overallScore"` // 0..100
-	OverallStatus      string                 `json:"overallStatus"` // healthy, degraded, critical
+	CheckMode          string                 `json:"checkMode,omitempty"` // passive | full
+	OverallScore       int                    `json:"overallScore"`        // 0..100
+	OverallStatus      string                 `json:"overallStatus"`       // healthy, degraded, critical
 	SummaryHeadline    HealthSummaryHeadline  `json:"summaryHeadline"`
 	PodToPod           PodMeshHealth          `json:"podToPod"`
 	PodToNode          PodNodeHealth          `json:"podToNode"`
@@ -18,20 +19,25 @@ type GlobalHealthReport struct {
 
 // HealthSummaryHeadline gives an at-a-glance, plain-language operator verdict.
 type HealthSummaryHeadline struct {
-	NodeCount           int    `json:"nodeCount"`
-	CrossNodeHealthy    int    `json:"crossNodeHealthy"`
-	CrossNodeTotal      int    `json:"crossNodeTotal"`
-	CrossNodeConnected  bool   `json:"crossNodeConnected"`
-	TotalServices       int    `json:"totalServices"`
-	BrokenServices      int    `json:"brokenServices"`
-	DegradedServices    int    `json:"degradedServices"`
-	NoEndpointServices  int    `json:"noEndpointServices"`
-	NeedsAttention      bool   `json:"needsAttention"`
-	HeadlineText        string `json:"headlineText"`
+	NodeCount               int    `json:"nodeCount"`
+	CrossNodeHealthy        int    `json:"crossNodeHealthy"`
+	CrossNodeTotal          int    `json:"crossNodeTotal"`
+	CrossNodeConnected      bool   `json:"crossNodeConnected"`
+	TotalServices           int    `json:"totalServices"`
+	VerifiedHealthyServices int    `json:"verifiedHealthyServices"`
+	PartialUntestedServices int    `json:"partialUntestedServices"`
+	PassiveReadyServices    int    `json:"passiveReadyServices"`
+	BrokenServices          int    `json:"brokenServices"`
+	DegradedServices        int    `json:"degradedServices"`
+	NoEndpointServices      int    `json:"noEndpointServices"`
+	NeedsAttention          bool   `json:"needsAttention"`
+	HeadlineText            string `json:"headlineText"`
 }
 
-// PodMeshHealth holds the N×N probe Pod connectivity & latency matrix.
+// PodMeshHealth holds the probe Pod connectivity & latency matrix (full N×N for <=12 nodes, O(N) ring+hub sampling for >12 nodes).
 type PodMeshHealth struct {
+	SamplingMode     string              `json:"samplingMode,omitempty"` // full | ring_hub
+	TotalNodes       int                 `json:"totalNodes,omitempty"`
 	TotalPairs       int                 `json:"totalPairs"`
 	HealthyPairs     int                 `json:"healthyPairs"`
 	FailedPairs      int                 `json:"failedPairs"`
@@ -104,28 +110,40 @@ type PodServiceCheckItem struct {
 
 // ServiceBackendSummary audits all cluster Services and their backing Endpoint Pods.
 type ServiceBackendSummary struct {
-	TotalServices    int                   `json:"totalServices"`
-	HealthyServices  int                   `json:"healthyServices"`
-	DegradedServices int                   `json:"degradedServices"`
-	BrokenServices   int                   `json:"brokenServices"`
-	NoEndpointSvcs   int                   `json:"noEndpointServices"`
-	Services         []ServiceHealthDetail `json:"services"`
+	TotalServices           int                   `json:"totalServices"`
+	HealthyServices         int                   `json:"healthyServices"`
+	VerifiedHealthyServices int                   `json:"verifiedHealthyServices"`
+	PartialUntestedServices int                   `json:"partialUntestedServices"`
+	PassiveReadyServices    int                   `json:"passiveReadyServices"`
+	DegradedServices        int                   `json:"degradedServices"`
+	BrokenServices          int                   `json:"brokenServices"`
+	NoEndpointSvcs          int                   `json:"noEndpointServices"`
+	ProbeSourceNodes        int                   `json:"probeSourceNodes"`
+	TotalReadyNodes         int                   `json:"totalReadyNodes"`
+	ProbeSourceNode         string                `json:"probeSourceNode,omitempty"`
+	ProbeSourcePod          string                `json:"probeSourcePod,omitempty"`
+	SourceCoverageNote      string                `json:"sourceCoverageNote,omitempty"`
+	Services                []ServiceHealthDetail `json:"services"`
 }
 
 // ServiceHealthDetail reports ClusterIP health vs direct backend Pod health per declared port.
 type ServiceHealthDetail struct {
-	Namespace          string                  `json:"namespace"`
-	Name               string                  `json:"name"`
-	Type               string                  `json:"type"`
-	ClusterIP          string                  `json:"clusterIP"`
-	Ports              []string                `json:"ports"`
-	Selector           map[string]string       `json:"selector,omitempty"`
-	ProbeSource        string                  `json:"probeSource,omitempty"`
-	ProbeSourcePod     string                  `json:"probeSourcePod,omitempty"`
-	ProbeSourceNode    string                  `json:"probeSourceNode,omitempty"`
-	Status             string                  `json:"status"` // healthy, degraded, broken, no-endpoints, untested
-	StatusLabel        string                  `json:"statusLabel,omitempty"` // 全部通过, 部分未测, 部分端口异常, 全部端口失败, 降级, 无后端
-	PortSummary        string                  `json:"portSummary,omitempty"` // e.g. "3 个端口：1 通、2 拒绝" or "2 个 TCP 端口通过，1 个 UDP 端口未测"
+	Namespace           string                  `json:"namespace"`
+	Name                string                  `json:"name"`
+	Type                string                  `json:"type"`
+	ClusterIP           string                  `json:"clusterIP"`
+	Ports               []string                `json:"ports"`
+	Selector            map[string]string       `json:"selector,omitempty"`
+	ProbeSource         string                  `json:"probeSource,omitempty"`
+	ProbeSourcePod      string                  `json:"probeSourcePod,omitempty"`
+	ProbeSourceNode     string                  `json:"probeSourceNode,omitempty"`
+	Status              string                  `json:"status"`                     // healthy, degraded, broken, no-endpoints, untested
+	HealthCategory      string                  `json:"healthCategory,omitempty"`   // verified_healthy, partial_untested, passive_ready, broken, degraded, no-endpoints
+	StatusLabel         string                  `json:"statusLabel,omitempty"`      // 全部通过, 主端口正常, 部分未测, 仅后端就绪, 部分端口异常, 全部端口失败, 降级, 无后端
+	PortSummary         string                  `json:"portSummary,omitempty"`      // e.g. "3 个端口：1 通、2 拒绝" or "本轮后端 Ready 1/1（未拨测）"
+	LastActiveCheckedAt *time.Time              `json:"lastActiveCheckedAt,omitempty"`
+	LastActiveStatus    string                  `json:"lastActiveStatus,omitempty"`
+	LastActiveSummary   string                  `json:"lastActiveSummary,omitempty"` // e.g. "上次 80/TCP、443/TCP 实测被拒绝"
 	TotalPorts         int                     `json:"totalPorts,omitempty"`
 	TestedPorts        int                     `json:"testedPorts,omitempty"`
 	HealthyPorts       int                     `json:"healthyPorts,omitempty"`

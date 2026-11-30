@@ -19,13 +19,14 @@ spec:
     spec:
       hostNetwork: true
       hostPID: true
+      priorityClassName: calico-netdiag-critical
       dnsPolicy: ClusterFirstWithHostNet
       tolerations:
         - operator: Exists
       containers:
         - name: agent
           image: docker.io/lammw12/calico-netdiag-agent:v0.1.0
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           securityContext:
             privileged: true
           env:
@@ -41,6 +42,12 @@ spec:
               value: "http://calico-netdiag-server.calico-netdiag.svc.cluster.local:8080"
             - name: TELEMETRY_MODE
               value: "auto"
+            - name: AGENT_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: calico-netdiag-auth
+                  key: token
+                  optional: true
           ports:
             - name: agent-http
               containerPort: 9191

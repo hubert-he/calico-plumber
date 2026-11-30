@@ -19,6 +19,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	vnetns "github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 )
 
 // ExecuteTraceCapture arms multi-interface AF_PACKET observers on the local node,
@@ -106,10 +107,10 @@ func ExecuteTraceCapture(ctx context.Context, nodeName string, req model.AgentTr
 		specs = append(specs, sniffSpec{nsPath: nsPath, iface: iface, stage: stage})
 	}
 
-	// Tunnel interface helper
+	// Tunnel interface helper (supports IPIP, VXLAN, and Calico WireGuard)
 	tunnelIface := ""
 	for _, tif := range hostInfo.TunnelInterfaces {
-		if tif.Type == "ipip" || tif.Type == "vxlan" {
+		if tif.Type == "ipip" || tif.Type == "vxlan" || tif.Type == "wireguard" {
 			tunnelIface = tif.Name
 			break
 		}
@@ -143,8 +144,18 @@ func ExecuteTraceCapture(ctx context.Context, nodeName string, req model.AgentTr
 	}
 	if req.Role == "dest" || req.Role == "both" {
 		if req.Role == "dest" {
-			if hostInfo.PrimaryNIC != "" {
-				addSpec("", hostInfo.PrimaryNIC, "dst_phy_nic")
+			dstPhyNIC := hostInfo.PrimaryNIC
+			// On multi-NIC nodes, look up the exact underlay interface facing the source node IP
+			if req.PeerNodeIP != "" {
+				if rd := dataplane.LookupHostRoute(req.PeerNodeIP); rd.Interface != "" &&
+					rd.Interface != "lo" &&
+					rd.Interface != tunnelIface &&
+					!strings.HasPrefix(rd.Interface, "cali") {
+					dstPhyNIC = rd.Interface
+				}
+			}
+			if dstPhyNIC != "" {
+				addSpec("", dstPhyNIC, "dst_phy_nic")
 			}
 			if tunnelIface != "" {
 				addSpec("", tunnelIface, "dst_tunnel")
@@ -284,13 +295,19 @@ func sniffTraceInterface(
 		if err != nil {
 			return err
 		}
-		if ifaceName == "tunl0" || strings.HasPrefix(ifaceName, "ipip") {
+		if ifaceName == "tunl0" || strings.HasPrefix(ifaceName, "ipip") || strings.HasPrefix(ifaceName, "wireguard") || strings.HasPrefix(ifaceName, "wg-") {
 			rawIPMode = true
 		}
 		proto := htons(syscall.ETH_P_ALL)
 		sfd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, int(proto))
 		if err != nil {
 			return err
+		}
+		// Enlarge socket receive buffer (4 MiB) so high-PPS 10G/25G NICs do not drop the single TraceFlow packet
+		_ = syscall.SetsockoptInt(sfd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024)
+		// Attach classic kernel BPF filter on L2 Ethernet interfaces to drop non-IPv4 noise (ARP, IPv6, LLDP) in kernel
+		if !rawIPMode {
+			attachIPv4EthernetBPF(sfd)
 		}
 		sll := &syscall.SockaddrLinklayer{
 			Protocol: proto,
@@ -318,7 +335,8 @@ func sniffTraceInterface(
 	}
 	defer syscall.Close(fd)
 
-	buf := make([]byte, 4096)
+	// 9216B supports Jumbo Frames (MTU 9000 + VXLAN/VLAN headers) without truncating inner headers
+	buf := make([]byte, 9216)
 	seenForward := false
 	seenReturn := false
 
@@ -405,7 +423,11 @@ func matchTracePacket(
 		udpOff := ihl
 		udpSrc := binary.BigEndian.Uint16(ipBytes[udpOff : udpOff+2])
 		udpDst := binary.BigEndian.Uint16(ipBytes[udpOff+2 : udpOff+4])
-		if udpDst == 4789 || udpSrc == 4789 {
+		vxlanPort := uint16(4789)
+		if req.VXLANPort > 0 && req.VXLANPort <= 65535 {
+			vxlanPort = uint16(req.VXLANPort)
+		}
+		if udpDst == vxlanPort || udpSrc == vxlanPort || udpDst == 4789 || udpSrc == 4789 {
 			vxlanOff := udpOff + 8
 			vni := uint32(ipBytes[vxlanOff+4])<<16 | uint32(ipBytes[vxlanOff+5])<<8 | uint32(ipBytes[vxlanOff+6])
 			outerHeader = fmt.Sprintf("VXLAN VNI=%d %s:%d → %s:%d", vni, outerSrc, udpSrc, outerDst, udpDst)
@@ -717,6 +739,25 @@ func formatTCPFlags(tcp *layers.TCP) string {
 
 func htons(v uint16) uint16 {
 	return (v << 8) | (v >> 8)
+}
+
+// attachIPv4EthernetBPF attaches a minimal classic BPF socket filter (SO_ATTACH_FILTER)
+// accepting only native IPv4 (0x0800) or 802.1Q VLAN-tagged IPv4 frames in kernel space.
+func attachIPv4EthernetBPF(sfd int) {
+	filter := []unix.SockFilter{
+		{Code: 0x28, Jt: 0, Jf: 0, K: 12},     // ldh [12] (EtherType)
+		{Code: 0x15, Jt: 3, Jf: 0, K: 0x0800}, // jeq #0x0800, accept, check_vlan
+		{Code: 0x15, Jt: 0, Jf: 3, K: 0x8100}, // jeq #0x8100, load_inner, drop
+		{Code: 0x28, Jt: 0, Jf: 0, K: 16},     // ldh [16] (inner EtherType)
+		{Code: 0x15, Jt: 0, Jf: 1, K: 0x0800}, // jeq #0x0800, accept, drop
+		{Code: 0x06, Jt: 0, Jf: 0, K: 0xffff}, // ret #65535 (accept)
+		{Code: 0x06, Jt: 0, Jf: 0, K: 0},      // ret #0 (drop)
+	}
+	prog := &unix.SockFprog{
+		Len:    uint16(len(filter)),
+		Filter: &filter[0],
+	}
+	_ = unix.SetsockoptSockFprog(sfd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, prog)
 }
 
 // Unused import guard for vnetns on non-linux tooling

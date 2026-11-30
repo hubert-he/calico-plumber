@@ -21,7 +21,7 @@ func main() {
 		podIP         = flag.String("pod-ip", envOr("POD_IP", ""), "Agent Pod/Host IP")
 		serverURL     = flag.String("server-url", envOr("SERVER_URL", "http://calico-netdiag-server.calico-netdiag.svc:8080"), "Control plane Server URL")
 		telemetryMode = flag.String("telemetry-mode", envOr("TELEMETRY_MODE", "auto"), "Telemetry mode: auto | ebpf | conntrack")
-		pollInterval  = flag.Duration("poll-interval", 2*time.Second, "Telemetry poll/report interval")
+		pollInterval  = flag.Duration("poll-interval", envDurationOr("POLL_INTERVAL", 5*time.Second), "Telemetry poll/report interval")
 	)
 	flag.Parse()
 
@@ -58,6 +58,15 @@ func main() {
 func envOr(k, def string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
+	}
+	return def
+}
+
+func envDurationOr(k string, def time.Duration) time.Duration {
+	if v := os.Getenv(k); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
 	}
 	return def
 }

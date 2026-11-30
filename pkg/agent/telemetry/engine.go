@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +27,8 @@ type Collector interface {
 type Engine struct {
 	nodeName      string
 	agentPodIP    string
-	serverURL     string
+	serverURLs    []string
+	authToken     string
 	requestedMode string // auto, ebpf, conntrack
 
 	mu         sync.RWMutex
@@ -44,12 +46,28 @@ func NewEngine(nodeName, agentPodIP, serverURL, requestedMode string) *Engine {
 		req = "auto"
 	}
 
+	var urls []string
+	for _, raw := range strings.Split(serverURL, ",") {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u != "" {
+			urls = append(urls, u)
+		}
+	}
+
 	e := &Engine{
 		nodeName:      nodeName,
 		agentPodIP:    agentPodIP,
-		serverURL:     strings.TrimRight(serverURL, "/"),
+		serverURLs:    urls,
+		authToken:     strings.TrimSpace(os.Getenv("AGENT_AUTH_TOKEN")),
 		requestedMode: req,
-		httpClient:    &http.Client{Timeout: 5 * time.Second},
+		httpClient: &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        8,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		},
 	}
 
 	switch req {
@@ -121,7 +139,7 @@ func (e *Engine) pushOnce(ctx context.Context) {
 		log.Printf("[telemetry] poll error: %v", err)
 	}
 
-	hostInfo := dataplane.InspectHost(e.nodeName)
+	hostInfo := dataplane.InspectHostCached(e.nodeName)
 	e.mu.Lock()
 	e.lastFlows = len(flows)
 	mode := e.activeMode
@@ -145,22 +163,36 @@ func (e *Engine) pushOnce(ctx context.Context) {
 		Flows:         flows,
 	}
 
-	if e.serverURL == "" {
+	if len(e.serverURLs) == 0 {
 		return
 	}
 	payload, err := json.Marshal(batch)
 	if err != nil {
 		return
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.serverURL+"/api/internal/agent/report", bytes.NewReader(payload))
-	if err != nil {
-		return
+	var lastErr error
+	for _, baseURL := range e.serverURLs {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/internal/agent/report", bytes.NewReader(payload))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if e.authToken != "" {
+			req.Header.Set("X-Calico-Plumber-Token", e.authToken)
+		}
+		resp, err := e.httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode < 400 {
+			return
+		}
+		lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, baseURL)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		log.Printf("[telemetry] report push failed: %v", err)
-		return
+	if lastErr != nil {
+		log.Printf("[telemetry] report push failed: %v", lastErr)
 	}
-	_ = resp.Body.Close()
 }

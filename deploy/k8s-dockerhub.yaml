@@ -28,7 +28,7 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "list", "watch"]
-  - apiGroups: ["crd.projectcalico.org"]
+  - apiGroups: ["crd.projectcalico.org", "projectcalico.org"]
     resources:
       - ippools
       - ipamblocks
@@ -40,6 +40,12 @@ rules:
       - caliconodestatuses
       - networkpolicies
       - globalnetworkpolicies
+      - stagednetworkpolicies
+      - stagedglobalnetworkpolicies
+      - hostendpoints
+      - networksets
+      - globalnetworksets
+      - tiers
     verbs: ["get", "list", "watch"]
   - apiGroups: ["operator.tigera.io"]
     resources: ["installations", "tigerastatuses"]
@@ -57,6 +63,24 @@ subjects:
   - kind: ServiceAccount
     name: calico-netdiag-server
     namespace: calico-netdiag
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: calico-netdiag-critical
+value: 1000000
+preemptionPolicy: Never
+globalDefault: false
+description: "High scheduling queue priority for calico-plumber without ever preempting/evicting customer business Pods."
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: calico-netdiag-auth
+  namespace: calico-netdiag
+type: Opaque
+stringData:
+  token: "calico-plumber-internal-v1-change-in-prod"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -79,15 +103,31 @@ spec:
         app.kubernetes.io/component: server
     spec:
       serviceAccountName: calico-netdiag-server
+      priorityClassName: calico-netdiag-critical
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule
       containers:
         - name: server
           image: docker.io/lammw12/calico-netdiag-server:v0.1.0
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           env:
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: AGENT_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: calico-netdiag-auth
+                  key: token
+                  optional: true
+            - name: HEALTH_CHECK_MODE
+              value: "passive"
           ports:
             - name: http
               containerPort: 8080
@@ -106,10 +146,10 @@ spec:
           resources:
             requests:
               cpu: 50m
-              memory: 64Mi
+              memory: 96Mi
             limits:
               cpu: 500m
-              memory: 256Mi
+              memory: 512Mi
 ---
 apiVersion: v1
 kind: Service
@@ -151,13 +191,14 @@ spec:
     spec:
       hostNetwork: true
       hostPID: true
+      priorityClassName: calico-netdiag-critical
       dnsPolicy: ClusterFirstWithHostNet
       tolerations:
         - operator: Exists
       containers:
         - name: agent
           image: docker.io/lammw12/calico-netdiag-agent:v0.1.0
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           securityContext:
             privileged: true
           env:
@@ -173,6 +214,12 @@ spec:
               value: "http://calico-netdiag-server.calico-netdiag.svc.cluster.local:8080"
             - name: TELEMETRY_MODE
               value: "auto"
+            - name: AGENT_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: calico-netdiag-auth
+                  key: token
+                  optional: true
           ports:
             - name: agent-http
               containerPort: 9191
@@ -232,12 +279,13 @@ spec:
         app.kubernetes.io/name: calico-netdiag
         app.kubernetes.io/component: probe
     spec:
+      priorityClassName: calico-netdiag-critical
       tolerations:
         - operator: Exists
       containers:
         - name: probe
           image: docker.io/lammw12/calico-netdiag-probe:v0.1.0
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           env:
             - name: NODE_NAME
               valueFrom:

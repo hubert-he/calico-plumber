@@ -19,15 +19,31 @@ spec:
         app.kubernetes.io/component: server
     spec:
       serviceAccountName: calico-netdiag-server
+      priorityClassName: calico-netdiag-critical
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule
       containers:
         - name: server
           image: docker.io/lammw12/calico-netdiag-server:v0.1.0
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           env:
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: AGENT_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: calico-netdiag-auth
+                  key: token
+                  optional: true
+            - name: HEALTH_CHECK_MODE
+              value: "passive"
           ports:
             - name: http
               containerPort: 8080
@@ -46,10 +62,10 @@ spec:
           resources:
             requests:
               cpu: 50m
-              memory: 64Mi
+              memory: 96Mi
             limits:
               cpu: 500m
-              memory: 256Mi
+              memory: 512Mi
 ---
 apiVersion: v1
 kind: Service

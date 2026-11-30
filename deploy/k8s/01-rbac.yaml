@@ -21,7 +21,7 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "list", "watch"]
-  - apiGroups: ["crd.projectcalico.org"]
+  - apiGroups: ["crd.projectcalico.org", "projectcalico.org"]
     resources:
       - ippools
       - ipamblocks
@@ -33,6 +33,12 @@ rules:
       - caliconodestatuses
       - networkpolicies
       - globalnetworkpolicies
+      - stagednetworkpolicies
+      - stagedglobalnetworkpolicies
+      - hostendpoints
+      - networksets
+      - globalnetworksets
+      - tiers
     verbs: ["get", "list", "watch"]
   - apiGroups: ["operator.tigera.io"]
     resources: ["installations", "tigerastatuses"]
@@ -50,3 +56,21 @@ subjects:
   - kind: ServiceAccount
     name: calico-netdiag-server
     namespace: calico-netdiag
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: calico-netdiag-critical
+value: 1000000
+preemptionPolicy: Never
+globalDefault: false
+description: "High scheduling queue priority for calico-plumber without ever preempting/evicting customer business Pods."
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: calico-netdiag-auth
+  namespace: calico-netdiag
+type: Opaque
+stringData:
+  token: "calico-plumber-internal-v1-change-in-prod"

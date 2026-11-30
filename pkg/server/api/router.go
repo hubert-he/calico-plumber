@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +30,7 @@ import (
 // Router serves all REST, WebSocket, internal Agent ingestion, Hugo docs, and SPA Web UI routes.
 type Router struct {
 	namespace  string
+	authToken  string
 	k8sStore   *k8s.Store
 	flows      *flowstore.Store
 	agents     *agentclient.Client
@@ -57,6 +61,7 @@ func NewRouter(
 
 	r := &Router{
 		namespace: namespace,
+		authToken: strings.TrimSpace(os.Getenv("AGENT_AUTH_TOKEN")),
 		k8sStore:  k8sStore,
 		flows:     flows,
 		agents:    agents,
@@ -67,13 +72,14 @@ func NewRouter(
 		staticFS:  staticFS,
 		docsFS:    docsFS,
 		upgrader: websocket.Upgrader{
-			CheckOrigin: func(req *http.Request) bool { return true },
+			CheckOrigin: isAllowedWSOrigin,
 		},
 	}
 
 	mux := http.NewServeMux()
-	// Internal agent ingestion
+	// Internal agent ingestion & Prometheus metrics
 	mux.HandleFunc("/api/internal/agent/report", r.handleAgentReport)
+	mux.HandleFunc("/metrics", r.handleMetrics)
 
 	// Public REST API v1
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -99,6 +105,7 @@ func NewRouter(
 	mux.HandleFunc("/api/v1/diag/pcap", r.handlePcapDownload)
 	mux.HandleFunc("/api/v1/health", r.handleHealth)
 	mux.HandleFunc("/api/v1/health/run", r.handleHealthRun)
+	mux.HandleFunc("/api/v1/health/recheck-service", r.handleHealthRecheckService)
 	mux.HandleFunc("/api/v1/incidents", r.handleIncidents)
 	mux.HandleFunc("/api/v1/incidents/retest", r.handleIncidentRetest)
 	mux.HandleFunc("/api/v1/audit/kernel", r.handleKernelAudit)
@@ -121,6 +128,13 @@ func (r *Router) handleAgentReport(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
+	}
+	if r.authToken != "" {
+		got := strings.TrimSpace(req.Header.Get("X-Calico-Plumber-Token"))
+		if subtle.ConstantTimeCompare([]byte(got), []byte(r.authToken)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized agent report"})
+			return
+		}
 	}
 	var batch model.AgentFlowBatch
 	if err := json.NewDecoder(req.Body).Decode(&batch); err != nil {
@@ -228,15 +242,23 @@ func (r *Router) buildOverview() model.ClusterNetworkOverview {
 				if state == "" {
 					state = bp.State
 				}
+				peerASN := bgpCfg.ASNumber
+				if bp.PeerASN > 0 {
+					peerASN = bp.PeerASN
+				}
 				bgpPeersOut = append(bgpPeersOut, model.BGPPeerSummary{
-					Name:       bp.Name,
-					SourceNode: n.Name,
-					PeerIP:     bp.PeerIP,
-					PeerNode:   nodeIPToName[bp.PeerIP],
-					ASNumber:   bgpCfg.ASNumber,
-					Scope:      scope,
-					State:      state,
-					Since:      bp.Since,
+					Name:           bp.Name,
+					SourceNode:     n.Name,
+					PeerIP:         bp.PeerIP,
+					PeerNode:       nodeIPToName[bp.PeerIP],
+					ASNumber:       peerASN,
+					Scope:          scope,
+					State:          state,
+					Since:          bp.Since,
+					RouteCount:     bp.ImportedRoutes,
+					ImportedRoutes: bp.ImportedRoutes,
+					ExportedRoutes: bp.ExportedRoutes,
+					LastError:      bp.LastError,
 				})
 			}
 		}
@@ -517,12 +539,30 @@ func (r *Router) handleHTTPProbe(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func isTCPDumpDisabledEnv() bool {
+	for _, k := range []string{"DISABLE_TCPDUMP", "DIAG_LITE_MODE"} {
+		v := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
+		if v == "1" || v == "true" || v == "yes" {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Router) handleTCPDumpWS(w http.ResponseWriter, req *http.Request) {
 	conn, err := r.upgrader.Upgrade(w, req, nil)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
+
+	if isTCPDumpDisabledEnv() {
+		_ = conn.WriteJSON(model.TCPDumpControlMessage{
+			Type:    "error",
+			Message: "当前集群已开启安全只读模式（DISABLE_TCPDUMP=true），在线抓包已禁用",
+		})
+		return
+	}
 
 	var dreq model.TCPDumpRequest
 	if err := conn.ReadJSON(&dreq); err != nil {
@@ -554,6 +594,10 @@ func (r *Router) handleTCPDumpWS(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Router) handlePcapDownload(w http.ResponseWriter, req *http.Request) {
+	if isTCPDumpDisabledEnv() {
+		http.Error(w, "packet capture disabled in read-only mode", http.StatusForbidden)
+		return
+	}
 	nodeName := req.URL.Query().Get("node")
 	captureID := req.URL.Query().Get("id")
 	if nodeName == "" || captureID == "" {
@@ -579,7 +623,43 @@ func (r *Router) handleHealthRun(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	rep, err := r.health.RunNow(req.Context())
+	mode := strings.TrimSpace(req.URL.Query().Get("mode"))
+	if mode == "" {
+		mode = "full"
+	}
+	rep, err := r.health.RunWithMode(req.Context(), mode)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (r *Router) handleHealthRecheckService(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Namespace  string `json:"namespace"`
+		Name       string `json:"name"`
+		SourceNode string `json:"sourceNode,omitempty"`
+	}
+	_ = json.NewDecoder(req.Body).Decode(&body)
+	if body.Namespace == "" {
+		body.Namespace = strings.TrimSpace(req.URL.Query().Get("namespace"))
+	}
+	if body.Name == "" {
+		body.Name = strings.TrimSpace(req.URL.Query().Get("name"))
+	}
+	if body.SourceNode == "" {
+		body.SourceNode = strings.TrimSpace(req.URL.Query().Get("sourceNode"))
+	}
+	if body.Namespace == "" || body.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "namespace and name are required"})
+		return
+	}
+	rep, err := r.health.RecheckService(req.Context(), body.Namespace, body.Name, body.SourceNode)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -753,6 +833,77 @@ func withCORS(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isAllowedWSOrigin(req *http.Request) bool {
+	origin := strings.TrimSpace(req.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(u.Host, req.Host) {
+		return true
+	}
+	hostOnly := strings.Split(u.Host, ":")[0]
+	return hostOnly == "localhost" || hostOnly == "127.0.0.1"
+}
+
+// handleMetrics exposes key cluster network telemetry & health metrics in standard Prometheus text format.
+func (r *Router) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	ov := r.buildOverview()
+	var sb strings.Builder
+	sb.WriteString("# HELP calico_plumber_node_ready Kubernetes node & agent readiness (1=both ready, 0=unready).\n")
+	sb.WriteString("# TYPE calico_plumber_node_ready gauge\n")
+	for _, n := range ov.Nodes {
+		val := 0
+		if n.Ready && n.AgentReady {
+			val = 1
+		}
+		sb.WriteString(fmt.Sprintf("calico_plumber_node_ready{node=%q,ip=%q,engine=%q} %d\n", n.Name, n.InternalIP, n.TelemetryEngine, val))
+	}
+
+	sb.WriteString("# HELP calico_plumber_bgp_peer_up BIRD BGP session established status (1=Established, 0=other).\n")
+	sb.WriteString("# TYPE calico_plumber_bgp_peer_up gauge\n")
+	sb.WriteString("# HELP calico_plumber_bgp_routes_imported Number of routes imported from BGP neighbor.\n")
+	sb.WriteString("# TYPE calico_plumber_bgp_routes_imported gauge\n")
+	for _, p := range ov.BGPPeers {
+		if p.Scope == "CRD Peer" {
+			continue
+		}
+		up := 0
+		if strings.Contains(strings.ToLower(p.State), "established") {
+			up = 1
+		}
+		sb.WriteString(fmt.Sprintf("calico_plumber_bgp_peer_up{source_node=%q,peer_ip=%q,peer_node=%q,scope=%q} %d\n", p.SourceNode, p.PeerIP, p.PeerNode, p.Scope, up))
+		sb.WriteString(fmt.Sprintf("calico_plumber_bgp_routes_imported{source_node=%q,peer_ip=%q} %d\n", p.SourceNode, p.PeerIP, p.ImportedRoutes))
+	}
+
+	sb.WriteString("# HELP calico_plumber_ippool_utilization_percent IPPool allocation percentage.\n")
+	sb.WriteString("# TYPE calico_plumber_ippool_utilization_percent gauge\n")
+	for _, pool := range ov.IPPools {
+		sb.WriteString(fmt.Sprintf("calico_plumber_ippool_utilization_percent{pool=%q,cidr=%q,encap=%q} %.2f\n", pool.Name, pool.CIDR, pool.EncapMode, pool.UtilizationPercent))
+	}
+
+	sb.WriteString("# HELP calico_plumber_active_flows Live concurrent flows across ready node agents.\n")
+	sb.WriteString("# TYPE calico_plumber_active_flows gauge\n")
+	sb.WriteString(fmt.Sprintf("calico_plumber_active_flows %d\n", ov.GlobalTraffic.ActiveFlows))
+	sb.WriteString("# HELP calico_plumber_window_flows Unique 5-tuples observed in the last 60s window.\n")
+	sb.WriteString("# TYPE calico_plumber_window_flows gauge\n")
+	sb.WriteString(fmt.Sprintf("calico_plumber_window_flows %d\n", ov.GlobalTraffic.WindowFlows))
+	sb.WriteString("# HELP calico_plumber_retransmits_per_min TCP retransmissions over the last 60s by phase.\n")
+	sb.WriteString("# TYPE calico_plumber_retransmits_per_min gauge\n")
+	sb.WriteString(fmt.Sprintf("calico_plumber_retransmits_per_min{phase=\"syn\"} %d\n", ov.GlobalTraffic.SynRetransmitsPerMin))
+	sb.WriteString(fmt.Sprintf("calico_plumber_retransmits_per_min{phase=\"established\"} %d\n", ov.GlobalTraffic.DataRetransmitsPerMin))
+	sb.WriteString("# HELP calico_plumber_avg_rtt_ms Cluster average TCP smoothed RTT in milliseconds.\n")
+	sb.WriteString("# TYPE calico_plumber_avg_rtt_ms gauge\n")
+	sb.WriteString(fmt.Sprintf("calico_plumber_avg_rtt_ms %.2f\n", ov.GlobalTraffic.AvgLatencyMs))
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(sb.String()))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {

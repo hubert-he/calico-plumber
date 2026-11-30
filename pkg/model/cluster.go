@@ -95,46 +95,59 @@ type NodeNetworkStatus struct {
 
 // TunnelIfaceInfo describes a Calico tunnel or primary interface on a node.
 type TunnelIfaceInfo struct {
-	Name  string `json:"name"`
-	Type  string `json:"type"` // physical, ipip, vxlan, ipvs
-	IP    string `json:"ip,omitempty"`
-	MAC   string `json:"mac,omitempty"`
-	MTU   int    `json:"mtu"`
-	State string `json:"state"`
+	Name      string `json:"name"`
+	Type      string `json:"type"` // physical, ipip, vxlan, wireguard, ipvs
+	IP        string `json:"ip,omitempty"`
+	MAC       string `json:"mac,omitempty"`
+	MTU       int    `json:"mtu"`
+	State     string `json:"state"`
+	SpeedMbps int    `json:"speedMbps,omitempty"`
+	RxDropped uint64 `json:"rxDropped,omitempty"`
+	TxDropped uint64 `json:"txDropped,omitempty"`
 }
 
 // BIRDProtocol represents a live BIRD BGP session on a node.
 type BIRDProtocol struct {
-	Name    string `json:"name"`
-	Proto   string `json:"proto"`
-	Table   string `json:"table"`
-	State   string `json:"state"`
-	Since   string `json:"since"`
-	Info    string `json:"info"`
-	PeerIP  string `json:"peerIP,omitempty"`
-	Node    string `json:"node,omitempty"`
+	Name           string `json:"name"`
+	Proto          string `json:"proto"`
+	Table          string `json:"table"`
+	State          string `json:"state"`
+	Since          string `json:"since"`
+	Info           string `json:"info"`
+	PeerIP         string `json:"peerIP,omitempty"`
+	PeerASN        int    `json:"peerAsn,omitempty"`
+	ImportedRoutes int    `json:"importedRoutes,omitempty"`
+	ExportedRoutes int    `json:"exportedRoutes,omitempty"`
+	LastError      string `json:"lastError,omitempty"`
+	Node           string `json:"node,omitempty"`
 }
 
 // BGPPeerSummary represents configured BGPPeer CRDs or live mesh peers.
 type BGPPeerSummary struct {
-	Name         string `json:"name"`
-	SourceNode   string `json:"sourceNode"`
-	PeerIP       string `json:"peerIP"`
-	PeerNode     string `json:"peerNode,omitempty"`
-	ASNumber     int    `json:"asNumber,omitempty"`
-	Scope        string `json:"scope"` // Mesh, Global, Node
-	State        string `json:"state"` // Established, Idle, Connect, Active
-	Since        string `json:"since,omitempty"`
-	RouteCount   int    `json:"routeCount,omitempty"`
+	Name           string `json:"name"`
+	SourceNode     string `json:"sourceNode"`
+	PeerIP         string `json:"peerIP"`
+	PeerNode       string `json:"peerNode,omitempty"`
+	ASNumber       int    `json:"asNumber,omitempty"`
+	Scope          string `json:"scope"` // Mesh, Global, Node
+	State          string `json:"state"` // Established, Idle, Connect, Active
+	Since          string `json:"since,omitempty"`
+	RouteCount     int    `json:"routeCount,omitempty"`
+	ImportedRoutes int    `json:"importedRoutes,omitempty"`
+	ExportedRoutes int    `json:"exportedRoutes,omitempty"`
+	LastError      string `json:"lastError,omitempty"`
 }
 
 // TrafficSummaryStats is a high-level real-time traffic snapshot.
 type TrafficSummaryStats struct {
-	ActiveFlows      int     `json:"activeFlows"`
-	TotalBytesPerSec float64 `json:"totalBytesPerSec"`
-	TotalPktsPerSec  float64 `json:"totalPktsPerSec"`
-	AvgLatencyMs     float64 `json:"avgLatencyMs"`
-	RetransmitsPerMin uint64 `json:"retransmitsPerMin"`
-	EBPFNodes        int     `json:"ebpfNodes"`
-	ConntrackNodes   int     `json:"conntrackNodes"`
+	ActiveFlows           int     `json:"activeFlows"`
+	WindowFlows           int     `json:"windowFlows"`
+	TotalBytesPerSec      float64 `json:"totalBytesPerSec"`
+	TotalPktsPerSec       float64 `json:"totalPktsPerSec"`
+	AvgLatencyMs          float64 `json:"avgLatencyMs"`
+	RetransmitsPerMin     uint64  `json:"retransmitsPerMin"`
+	SynRetransmitsPerMin  uint64  `json:"synRetransmitsPerMin"`
+	DataRetransmitsPerMin uint64  `json:"dataRetransmitsPerMin"`
+	EBPFNodes             int     `json:"ebpfNodes"`
+	ConntrackNodes        int     `json:"conntrackNodes"`
 }

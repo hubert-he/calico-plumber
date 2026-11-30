@@ -13,6 +13,7 @@ cmd/server/ui/*
 !cmd/server/ui/.gitkeep
 cmd/server/docs/*
 !cmd/server/docs/.gitkeep
+pkg/agent/telemetry/bpf/flow_*_bpfel.*
 
 # Private cluster manifests & secrets
 deploy/k8s/05-ingress-everoute.yaml

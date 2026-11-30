@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"calico-netdiag/pkg/agent/netns"
 	"calico-netdiag/pkg/model"
@@ -29,24 +31,69 @@ type HostDataplaneInfo struct {
 	BGPProtocols     []model.BIRDProtocol
 }
 
+var (
+	staticHostOnce      sync.Once
+	cachedKernelVersion string
+	cachedBTFAvailable  bool
+
+	kpCacheMu      sync.Mutex
+	cachedNFTMode  bool
+	lastNFTChecked time.Time
+
+	hostCacheMu     sync.Mutex
+	cachedHostInfo  HostDataplaneInfo
+	cachedHostNode  string
+	lastHostInspect time.Time
+)
+
+func initStaticHostFacts() {
+	staticHostOnce.Do(func() {
+		if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+			cachedKernelVersion = strings.TrimSpace(string(b))
+		}
+		if st, err := os.Stat("/sys/kernel/btf/vmlinux"); err == nil && st.Size() > 0 {
+			cachedBTFAvailable = true
+		}
+	})
+}
+
+// InspectHostCached returns cached HostDataplaneInfo (refreshed at most every 30s)
+// so frequent 2~3s telemetry heartbeats do not repeatedly dump netlink/BIRD or fork nft.
+func InspectHostCached(nodeName string) HostDataplaneInfo {
+	hostCacheMu.Lock()
+	if !lastHostInspect.IsZero() && cachedHostNode == nodeName && time.Since(lastHostInspect) < 30*time.Second {
+		cp := cachedHostInfo
+		hostCacheMu.Unlock()
+		return cp
+	}
+	hostCacheMu.Unlock()
+
+	fresh := InspectHost(nodeName)
+
+	hostCacheMu.Lock()
+	cachedHostInfo = fresh
+	cachedHostNode = nodeName
+	lastHostInspect = time.Now()
+	hostCacheMu.Unlock()
+	return fresh
+}
+
 // InspectHost inspects live node interfaces, kernel capabilities, kube-proxy mode, and BIRD status.
 func InspectHost(nodeName string) HostDataplaneInfo {
+	initStaticHostFacts()
 	info := HostDataplaneInfo{
+		KernelVersion: cachedKernelVersion,
+		BTFAvailable:  cachedBTFAvailable,
 		KubeProxyMode: model.KubeProxyIptables,
 	}
 
-	if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
-		info.KernelVersion = strings.TrimSpace(string(b))
-	}
-	if st, err := os.Stat("/sys/kernel/btf/vmlinux"); err == nil && st.Size() > 0 {
-		info.BTFAvailable = true
-	}
 	if b, err := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_acct"); err == nil {
 		info.ConntrackAcct = strings.TrimSpace(string(b)) == "1"
 	}
 
-	info.PrimaryNIC, info.NICMTU = detectPrimaryNIC()
-	info.TunnelInterfaces, info.KubeProxyMode = detectLinksAndKubeProxy(info.PrimaryNIC)
+	links, _ := netlink.LinkList()
+	info.PrimaryNIC, info.NICMTU = detectPrimaryNICFromLinks(links)
+	info.TunnelInterfaces, info.KubeProxyMode = detectLinksAndKubeProxyFromLinks(links, info.PrimaryNIC)
 	for _, tif := range info.TunnelInterfaces {
 		if tif.Type == "physical" && tif.IP != "" {
 			info.PrimaryIP = tif.IP
@@ -58,7 +105,36 @@ func InspectHost(nodeName string) HostDataplaneInfo {
 	return info
 }
 
-func detectPrimaryNIC() (string, int) {
+func detectPrimaryNICFromLinks(links []netlink.Link) (string, int) {
+	// 1. Prefer the interface carrying Kubernetes NodeInternalIP (POD_IP in hostNetwork Agent, or NODE_IP)
+	// so dual-NIC nodes (Management NIC with default gateway + Data/Bond NIC for K8s/Calico) pick the true data NIC.
+	for _, envKey := range []string{"NODE_IP", "POD_IP"} {
+		cand := strings.TrimSpace(os.Getenv(envKey))
+		if cand == "" {
+			continue
+		}
+		targetIP := net.ParseIP(cand)
+		if targetIP == nil {
+			continue
+		}
+		for _, l := range links {
+			name := l.Attrs().Name
+			if name == "lo" || name == "kube-ipvs0" || strings.HasPrefix(name, "cali") || strings.HasPrefix(name, "tunl") || strings.Contains(name, "vxlan") || strings.HasPrefix(name, "wireguard") {
+				continue
+			}
+			addrs, err := netlink.AddrList(l, netlink.FAMILY_V4)
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				if a.IP != nil && a.IP.Equal(targetIP) {
+					return name, l.Attrs().MTU
+				}
+			}
+		}
+	}
+
+	// 2. Fallback to the default IPv4 route interface (0.0.0.0/0)
 	routes, err := netlink.RouteList(nil, netlink.FAMILY_V4)
 	if err == nil {
 		for _, r := range routes {
@@ -72,14 +148,12 @@ func detectPrimaryNIC() (string, int) {
 	return "", 0
 }
 
-func detectLinksAndKubeProxy(primaryNIC string) ([]model.TunnelIfaceInfo, model.KubeProxyMode) {
+func detectLinksAndKubeProxyFromLinks(links []netlink.Link, primaryNIC string) ([]model.TunnelIfaceInfo, model.KubeProxyMode) {
 	var ifaces []model.TunnelIfaceInfo
 	kpMode := model.KubeProxyIptables
 	hasIPVS := false
 
-	links, err := netlink.LinkList()
-	if err == nil {
-		for _, l := range links {
+	for _, l := range links {
 			attrs := l.Attrs()
 			name := attrs.Name
 			ifType := ""
@@ -87,10 +161,14 @@ func detectLinksAndKubeProxy(primaryNIC string) ([]model.TunnelIfaceInfo, model.
 			case name == primaryNIC && primaryNIC != "":
 				ifType = "physical"
 			case name == "tunl0" || strings.HasPrefix(name, "ipip"):
+				// Ignore unused/down default kernel tunl0 with no IP address unless active
+				if addrs, _ := netlink.AddrList(l, netlink.FAMILY_V4); len(addrs) == 0 && attrs.Flags&net.FlagUp == 0 {
+					continue
+				}
 				ifType = "ipip"
-			case name == "vxlan.calico" || strings.Contains(name, "vxlan"):
+			case name == "vxlan.calico" || name == "vxlan-v6.calico":
 				ifType = "vxlan"
-			case name == "wireguard.cali":
+			case name == "wireguard.cali" || name == "wg-v6.cali":
 				ifType = "wireguard"
 			case name == "kube-ipvs0":
 				ifType = "ipvs"
@@ -108,18 +186,23 @@ func detectLinksAndKubeProxy(primaryNIC string) ([]model.TunnelIfaceInfo, model.
 			if attrs.Flags&net.FlagUp != 0 && state == "unknown" {
 				state = "UP"
 			}
+			speedMbps, rxDrop, txDrop := readSysfsLinkStats(name)
 			ifaces = append(ifaces, model.TunnelIfaceInfo{
-				Name:  name,
-				Type:  ifType,
-				IP:    ipStr,
-				MAC:   attrs.HardwareAddr.String(),
-				MTU:   attrs.MTU,
-				State: strings.ToUpper(state),
+				Name:      name,
+				Type:      ifType,
+				IP:        ipStr,
+				MAC:       attrs.HardwareAddr.String(),
+				MTU:       attrs.MTU,
+				State:     strings.ToUpper(state),
+				SpeedMbps: speedMbps,
+				RxDropped: rxDrop,
+				TxDropped: txDrop,
 			})
-		}
 	}
 
-	if hasIPVS {
+	if checkCalicoBPFDataplane() {
+		kpMode = model.KubeProxyEBPF
+	} else if hasIPVS {
 		kpMode = model.KubeProxyIPVS
 	} else if checkNFTablesKubeProxy() {
 		kpMode = model.KubeProxyNFTables
@@ -127,15 +210,58 @@ func detectLinksAndKubeProxy(primaryNIC string) ([]model.TunnelIfaceInfo, model.
 	return ifaces, kpMode
 }
 
-func checkNFTablesKubeProxy() bool {
-	if _, err := exec.LookPath("nft"); err != nil {
-		return false
+func readSysfsLinkStats(name string) (speedMbps int, rxDropped uint64, txDropped uint64) {
+	if name == "" {
+		return 0, 0, 0
 	}
-	out, err := exec.Command("nft", "list", "tables").CombinedOutput()
+	if b, err := os.ReadFile(fmt.Sprintf("/sys/class/net/%s/speed", name)); err == nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && v > 0 {
+			speedMbps = v
+		}
+	}
+	if b, err := os.ReadFile(fmt.Sprintf("/sys/class/net/%s/statistics/rx_dropped", name)); err == nil {
+		rxDropped, _ = strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	}
+	if b, err := os.ReadFile(fmt.Sprintf("/sys/class/net/%s/statistics/tx_dropped", name)); err == nil {
+		txDropped, _ = strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	}
+	return speedMbps, rxDropped, txDropped
+}
+
+func checkCalicoBPFDataplane() bool {
+	entries, err := os.ReadDir("/sys/fs/bpf/tc/globals")
 	if err != nil {
 		return false
 	}
-	return strings.Contains(string(out), "kube-proxy")
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "cali_v4_nat") || strings.HasPrefix(e.Name(), "cali_v4_ct") {
+			return true
+		}
+	}
+	return false
+}
+
+func checkNFTablesKubeProxy() bool {
+	kpCacheMu.Lock()
+	if !lastNFTChecked.IsZero() && time.Since(lastNFTChecked) < 120*time.Second {
+		res := cachedNFTMode
+		kpCacheMu.Unlock()
+		return res
+	}
+	kpCacheMu.Unlock()
+
+	found := false
+	if _, err := exec.LookPath("nft"); err == nil {
+		if out, err := exec.Command("nft", "list", "tables").CombinedOutput(); err == nil {
+			found = strings.Contains(string(out), "kube-proxy")
+		}
+	}
+
+	kpCacheMu.Lock()
+	cachedNFTMode = found
+	lastNFTChecked = time.Now()
+	kpCacheMu.Unlock()
+	return found
 }
 
 // RouteDecision holds the host kernel route lookup result for a destination IP.

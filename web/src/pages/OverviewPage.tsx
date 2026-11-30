@@ -13,45 +13,102 @@ import {
   Clock,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { ClusterNetworkOverview, GlobalHealthReport } from '../api/types';
+import type { ClusterNetworkOverview, GlobalHealthReport, HealthFilterKey } from '../api/types';
 import { EncapBadge, EngineBadge, SectionCard, StatusPill } from '../components/common/Badges';
 import { formatBps, formatLatency, formatRelTime } from '../utils/format';
 
 export function OverviewPage({
+  overviewData,
+  onRefreshOverview,
   onNavigate,
   onOpenHealth,
 }: {
+  overviewData?: ClusterNetworkOverview | null;
+  onRefreshOverview?: () => Promise<ClusterNetworkOverview>;
   onNavigate: (tab: string) => void;
-  onOpenHealth?: (filter?: 'all' | 'abnormal' | 'broken' | 'degraded' | 'no-endpoints' | 'healthy') => void;
+  onOpenHealth?: (filter?: HealthFilterKey) => void;
 }) {
-  const [data, setData] = useState<ClusterNetworkOverview | null>(null);
+  const [localData, setLocalData] = useState<ClusterNetworkOverview | null>(overviewData || null);
   const [health, setHealth] = useState<GlobalHealthReport | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!overviewData);
   const [error, setError] = useState('');
 
-  const load = () => {
-    setLoading(true);
-    Promise.all([api.getOverview(), api.getHealth().catch(() => null)])
-      .then(([d, h]) => {
-        setData(d);
-        if (h) setHealth(h);
-        setError('');
-      })
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
-  };
+  const data = overviewData || localData;
 
   useEffect(() => {
-    load();
-    const timer = setInterval(load, 8000);
-    return () => clearInterval(timer);
+    if (overviewData) {
+      setLocalData(overviewData);
+      setLoading(false);
+    }
+  }, [overviewData]);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const ovPromise = onRefreshOverview ? onRefreshOverview() : api.getOverview();
+      const [d, h] = await Promise.all([ovPromise, api.getHealth().catch(() => null)]);
+      setLocalData(d);
+      if (h) setHealth(h);
+      setError('');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Sequential visibility-aware health summary refresh (avoids duplicate overview polling & connection pool pile-up)
+  useEffect(() => {
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const pollHealth = async () => {
+      if (cancelled) return;
+      if (!document.hidden) {
+        try {
+          if (!overviewData && !onRefreshOverview) {
+            const d = await api.getOverview();
+            if (!cancelled) setLocalData(d);
+          }
+          const h = await api.getHealth().catch(() => null);
+          if (!cancelled && h) setHealth(h);
+          if (!cancelled) setError('');
+        } catch (e: unknown) {
+          if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+        } finally {
+          if (!cancelled) setLoading(false);
+        }
+      }
+      if (!cancelled) {
+        timerId = window.setTimeout(pollHealth, 15000);
+      }
+    };
+
+    pollHealth();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   if (loading && !data) {
     return <div className="p-8 text-sm text-slate-500">正在加载 Calico 集群网络全景...</div>;
   }
   if (error && !data) {
-    return <div className="p-8 text-sm text-rose-600">加载失败：{error}</div>;
+    return (
+      <div className="p-8 space-y-3">
+        <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-sm text-rose-700 dark:text-rose-300 flex items-center justify-between gap-4">
+          <span>集群总览数据拉取失败：{error}</span>
+          <button
+            onClick={load}
+            className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition"
+          >
+            立即重试
+          </button>
+        </div>
+      </div>
+    );
   }
   if (!data) return null;
 
@@ -100,8 +157,12 @@ export function OverviewPage({
         const degraded = health.serviceBackends.degradedServices;
         const noEp = health.serviceBackends.noEndpointServices;
         const totalSvcs = health.serviceBackends.totalServices;
-        const hasIssue = crossFailed > 0 || broken > 0 || degraded > 0;
-        const openHealth = (f?: 'all' | 'abnormal' | 'broken' | 'degraded' | 'no-endpoints' | 'healthy') => {
+        const verified = health.serviceBackends.verifiedHealthyServices ?? 0;
+        const partialUntested = health.serviceBackends.partialUntestedServices ?? 0;
+        const passiveReady = health.serviceBackends.passiveReadyServices ?? 0;
+        const abnormalCount = broken + degraded;
+        const hasIssue = crossFailed > 0 || abnormalCount > 0;
+        const openHealth = (f?: HealthFilterKey) => {
           if (onOpenHealth) onOpenHealth(f);
           else onNavigate('health');
         };
@@ -120,7 +181,7 @@ export function OverviewPage({
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
               )}
               <div className="space-y-1 min-w-0">
-                <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-[#201B18] dark:text-[#F5F0EA] leading-relaxed">
+                <div className="flex flex-wrap items-center gap-1 text-sm font-semibold text-[#201B18] dark:text-[#F5F0EA] leading-relaxed">
                   <span>
                     {health.podToPod.nodes.length} 个节点的跨节点探针
                     {crossTotal > 0
@@ -130,38 +191,62 @@ export function OverviewPage({
                       : '在线'}
                     。
                   </span>
-                  <span>{totalSvcs} 个 Service 中，</span>
+                  <span>{totalSvcs} 个服务：</span>
                   <button
                     type="button"
-                    onClick={() => openHealth('broken')}
-                    className={`px-1.5 py-0.2 rounded font-bold transition ${
-                      broken > 0
-                        ? 'bg-rose-100 text-rose-700 hover:bg-rose-200 dark:bg-rose-950/70 dark:text-rose-300'
-                        : 'text-emerald-700 dark:text-emerald-400 hover:underline'
-                    }`}
+                    onClick={() => openHealth('verified_healthy')}
+                    className="px-1.5 py-0.2 rounded font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 hover:underline transition"
                   >
-                    {broken} 个探测失败
+                    {verified} 个端口全通
                   </button>
-                  <span>、</span>
+                  {partialUntested > 0 && (
+                    <>
+                      <span>，</span>
+                      <button
+                        type="button"
+                        onClick={() => openHealth('partial_untested')}
+                        className="px-1.5 py-0.2 rounded font-semibold text-[#6C4824] dark:text-[#FBB040] bg-[#FFF4E4] dark:bg-[#F08C18]/15 hover:underline transition"
+                      >
+                        {partialUntested} 个部分未测
+                      </button>
+                    </>
+                  )}
+                  <span>，</span>
                   <button
                     type="button"
-                    onClick={() => openHealth('degraded')}
+                    onClick={() => openHealth(broken > 0 ? 'broken' : degraded > 0 ? 'degraded' : 'abnormal')}
                     className={`px-1.5 py-0.2 rounded font-bold transition ${
-                      degraded > 0
-                        ? 'bg-[#FFF4E4] text-[#9E4A05] hover:bg-[#FDE6C4] dark:bg-[#F08C18]/20 dark:text-[#FBB040]'
+                      abnormalCount > 0
+                        ? 'bg-rose-100 text-rose-700 hover:bg-rose-200 dark:bg-rose-950/70 dark:text-rose-300'
                         : 'text-[#574D44] dark:text-[#A39587] hover:underline'
                     }`}
                   >
-                    {degraded} 个降级
+                    {abnormalCount} 个异常
                   </button>
-                  <span>、</span>
-                  <button
-                    type="button"
-                    onClick={() => openHealth('no-endpoints')}
-                    className="px-1.5 py-0.2 rounded font-semibold bg-[#F7F3EE] text-[#574D44] hover:bg-[#EFE7DD] dark:bg-[#25201C] dark:text-[#D5C9BC] transition"
-                  >
-                    {noEp} 个无后端
-                  </button>
+                  {passiveReady > 0 && (
+                    <>
+                      <span>，</span>
+                      <button
+                        type="button"
+                        onClick={() => openHealth('passive_ready')}
+                        className="px-1.5 py-0.2 rounded font-semibold bg-[#FAF6F1] text-[#574D44] border border-[#E5D8C8] hover:bg-[#EFE7DD] dark:bg-[#25201C] dark:text-[#D5C9BC] dark:border-[#3A322A] transition"
+                      >
+                        {passiveReady} 个仅确认后端就绪
+                      </button>
+                    </>
+                  )}
+                  {noEp > 0 && (
+                    <>
+                      <span>，</span>
+                      <button
+                        type="button"
+                        onClick={() => openHealth('no-endpoints')}
+                        className="px-1.5 py-0.2 rounded font-semibold bg-[#F7F3EE] text-[#574D44] hover:bg-[#EFE7DD] dark:bg-[#25201C] dark:text-[#D5C9BC] transition"
+                      >
+                        {noEp} 个无后端
+                      </button>
+                    </>
+                  )}
                   <span>。</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#7A6A5B] dark:text-[#A39587] font-mono">
@@ -169,6 +254,9 @@ export function OverviewPage({
                     <Clock className="w-3 h-3" />
                     最近巡检：{new Date(health.checkedAt).toLocaleTimeString()}（耗时 {health.durationMs} ms）
                   </span>
+                  {health.serviceBackends.sourceCoverageNote && (
+                    <span>{health.serviceBackends.sourceCoverageNote}</span>
+                  )}
                   <span>综合评分：{health.overallScore}</span>
                 </div>
               </div>
@@ -226,9 +314,13 @@ export function OverviewPage({
         <KpiCard
           icon={<Activity className="w-4 h-4 text-[#047857] dark:text-emerald-400" />}
           iconBg="bg-emerald-50 border-emerald-200/80 dark:bg-emerald-950/50 dark:border-emerald-800/60"
-          label="实时活跃五元组"
+          label="节点实时活跃流"
           value={String(data.globalTraffic.activeFlows)}
-          sub={`吞吐 ${formatBps(data.globalTraffic.totalBytesPerSec)}`}
+          sub={
+            data.globalTraffic.windowFlows && data.globalTraffic.windowFlows !== data.globalTraffic.activeFlows
+              ? `60s 五元组 ${data.globalTraffic.windowFlows} · ${formatBps(data.globalTraffic.totalBytesPerSec)}`
+              : `吞吐 ${formatBps(data.globalTraffic.totalBytesPerSec)}`
+          }
           onClick={() => onNavigate('topology')}
         />
         <KpiCard
@@ -236,7 +328,12 @@ export function OverviewPage({
           iconBg="bg-[#FFF4E4] border-[#FAD4A1] dark:bg-[#F08C18]/20 dark:border-[#F08C18]/40"
           label="平均连接延迟 (RTT)"
           value={formatLatency(data.globalTraffic.avgLatencyMs)}
-          sub={`重传 ${data.globalTraffic.retransmitsPerMin} /min`}
+          sub={
+            data.globalTraffic.retransmitsPerMin > 0 &&
+            (data.globalTraffic.synRetransmitsPerMin !== undefined || data.globalTraffic.dataRetransmitsPerMin !== undefined)
+              ? `重传 ${data.globalTraffic.retransmitsPerMin}/m (建连 ${data.globalTraffic.synRetransmitsPerMin || 0} · 丢包 ${data.globalTraffic.dataRetransmitsPerMin || 0})`
+              : `重传 ${data.globalTraffic.retransmitsPerMin} /min`
+          }
           onClick={() => onNavigate('topology')}
         />
         <KpiCard
@@ -294,18 +391,30 @@ export function OverviewPage({
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex flex-wrap gap-1">
-                      {(n.tunnelInterfaces || []).map((tif) => (
-                        <span
-                          key={tif.name}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono border ${
-                            tif.type === 'vxlan' || tif.type === 'ipip'
-                              ? 'bg-[#FFF4E4] text-[#9E4A05] border-[#FAD4A1] dark:bg-[#F08C18]/15 dark:text-[#FBB040] dark:border-[#F08C18]/40'
-                              : 'bg-[#FFF4E4] text-[#9E4A05] border-[#FAD4A1] dark:bg-[#F08C18]/20 dark:text-[#FBB040] dark:border-[#F08C18]/40'
-                          }`}
-                        >
-                          {tif.name} ({tif.mtu})
-                        </span>
-                      ))}
+                      {(n.tunnelInterfaces || []).map((tif) => {
+                        const isTunnel = tif.type === 'vxlan' || tif.type === 'ipip' || tif.type === 'wireguard';
+                        const speedLabel =
+                          tif.speedMbps && tif.speedMbps >= 1000
+                            ? ` · ${Math.round(tif.speedMbps / 1000)}G`
+                            : tif.speedMbps
+                              ? ` · ${tif.speedMbps}M`
+                              : '';
+                        return (
+                          <span
+                            key={tif.name}
+                            title={`类型: ${tif.type} | 状态: ${tif.state} | MTU: ${tif.mtu}${tif.ip ? ` | IP: ${tif.ip}` : ''}`}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono border ${
+                              isTunnel
+                                ? 'bg-[#FFF4E4] text-[#9E4A05] border-[#FAD4A1] dark:bg-[#F08C18]/15 dark:text-[#FBB040] dark:border-[#F08C18]/40'
+                                : 'bg-[#F7F3EE] text-[#201B18] border-[#E9E1D6] dark:bg-[#25201C] dark:text-[#E5DDD5] dark:border-[#362E27]'
+                            }`}
+                          >
+                            <span>
+                              {tif.name} ({tif.mtu}{speedLabel})
+                            </span>
+                          </span>
+                        );
+                      })}
                       {(!n.tunnelInterfaces || n.tunnelInterfaces.length === 0) && (
                         <span className="text-[#8C7F73] font-mono">{n.primaryNIC || '—'}</span>
                       )}
@@ -317,7 +426,7 @@ export function OverviewPage({
                   </td>
                   <td className="px-4 py-3 font-mono">
                     <div className="text-[#201B18] dark:text-[#F5F0EA]">{n.activeFlowsCount} flows</div>
-                    <div className="text-[11px] text-[#8C7F73] dark:text-[#A39587]">{formatRelTime(n.lastHeartbeat)}</div>
+                    <div className="text-[11px] text-[#8C7F73] dark:text-[#A39587]">{formatRelTime(n.lastHeartbeat, data.updatedAt)}</div>
                   </td>
                 </tr>
               ))}
@@ -421,24 +530,59 @@ export function OverviewPage({
                   <tr>
                     <th className="text-left px-4 py-2 font-medium">源节点</th>
                     <th className="text-left px-4 py-2 font-medium">Peer / 对端节点</th>
-                    <th className="text-left px-4 py-2 font-medium">类型</th>
+                    <th className="text-left px-4 py-2 font-medium">类型 / AS</th>
+                    <th className="text-left px-4 py-2 font-medium">收/发路由</th>
                     <th className="text-left px-4 py-2 font-medium">状态</th>
                     <th className="text-left px-4 py-2 font-medium">建立时间</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F2ECE4] dark:divide-[#2E2721]">
-                  {data.bgpPeers.map((peer, idx) => (
-                    <tr key={`${peer.sourceNode}-${peer.name}-${idx}`} className="hover:bg-[#FDF8F2] dark:hover:bg-[#25201C]/40">
-                      <td className="px-4 py-2.5 font-mono text-[#201B18] dark:text-[#F5F0EA]">{peer.sourceNode}</td>
-                      <td className="px-4 py-2.5 font-mono">
-                        <div className="text-[#201B18] dark:text-[#F5F0EA]">{peer.peerIP || peer.name}</div>
-                        {peer.peerNode && <div className="text-[10px] text-[#8C7F73] dark:text-[#A39587]">{peer.peerNode}</div>}
-                      </td>
-                      <td className="px-4 py-2.5 text-[#574D44] dark:text-[#A39587]">{peer.scope}</td>
-                      <td className="px-4 py-2.5"><StatusPill status={peer.state} /></td>
-                      <td className="px-4 py-2.5 font-mono text-[#8C7F73] dark:text-[#A39587]">{peer.since || '—'}</td>
-                    </tr>
-                  ))}
+                  {data.bgpPeers.map((peer, idx) => {
+                    const isEBGP = Boolean(peer.asNumber && data.bgpAsNumber && peer.asNumber !== data.bgpAsNumber);
+                    const hasRouteCounts = peer.importedRoutes !== undefined || peer.exportedRoutes !== undefined;
+                    return (
+                      <tr key={`${peer.sourceNode}-${peer.name}-${idx}`} className="hover:bg-[#FDF8F2] dark:hover:bg-[#25201C]/40">
+                        <td className="px-4 py-2.5 font-mono text-[#201B18] dark:text-[#F5F0EA]">{peer.sourceNode}</td>
+                        <td className="px-4 py-2.5 font-mono">
+                          <div className="text-[#201B18] dark:text-[#F5F0EA]">{peer.peerIP || peer.name}</div>
+                          {peer.peerNode && <div className="text-[10px] text-[#8C7F73] dark:text-[#A39587]">{peer.peerNode}</div>}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="text-[#574D44] dark:text-[#A39587]">{peer.scope}</div>
+                          {peer.asNumber ? (
+                            <div className={`text-[10px] font-mono ${isEBGP ? 'text-[#D9720B] dark:text-[#FBB040] font-semibold' : 'text-[#8C7F73]'}`}>
+                              AS {peer.asNumber}{isEBGP ? ' (eBGP)' : ''}
+                            </div>
+                          ) : null}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[11px]">
+                          {hasRouteCounts ? (
+                            <span
+                              title={`Imported: ${peer.importedRoutes || 0} prefixes | Exported: ${peer.exportedRoutes || 0} prefixes`}
+                              className={
+                                peer.state.toLowerCase().includes('established') && (peer.importedRoutes || 0) === 0 && (peer.exportedRoutes || 0) === 0
+                                  ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                                  : 'text-[#201B18] dark:text-[#E5DDD5]'
+                              }
+                            >
+                              ↓{peer.importedRoutes || 0} / ↑{peer.exportedRoutes || 0}
+                            </span>
+                          ) : (
+                            <span className="text-[#8C7F73]">—</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <StatusPill status={peer.state} />
+                          {peer.lastError && !peer.state.toLowerCase().includes('established') && (
+                            <div className="text-[10px] text-rose-600 dark:text-rose-400 mt-0.5 max-w-[160px] truncate" title={peer.lastError}>
+                              {peer.lastError}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[#8C7F73] dark:text-[#A39587]">{peer.since || '—'}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             ) : (

@@ -57,21 +57,34 @@ export function TraceFlowPage({ initialReq, returnTopologyCtx, onReturnTopology 
   useEffect(() => {
     Promise.all([api.listPods(), api.listServices(), api.getOverview(), api.getTraceFlowHistory()]).then(
       ([podList, svcList, ov, hist]) => {
-        const runningPods = podList.filter((p) => p.phase === 'Running' && p.ip && !p.hostNetwork);
+        // Include hostNetwork Running Pods too (Ingress / CSI / DaemonSets) so operators can trace hostNetwork paths!
+        const runningPods = podList.filter((p) => p.phase === 'Running' && p.ip);
+        const cniPods = runningPods.filter((p) => !p.hostNetwork);
         setPods(runningPods);
         setServices(svcList);
         setNodeDetails(ov.nodes || []);
         setNodes((ov.nodes || []).map((n) => ({ name: n.name, ip: n.internalIP })));
         setHistory(hist);
-        // Smart initial defaults if none passed (keep result empty on initial entry so the 3 quick scenarios show!)
+        // Smart initial defaults if none passed (prefer non-hostNetwork probe pods for quick presets)
+        const baseList = cniPods.length > 0 ? cniPods : runningPods;
         if (!initialReq?.srcPod && runningPods.length > 0 && !srcPod) {
-          const defSrc = runningPods.find((p) => p.namespace === 'calico-netdiag' && p.name.includes('probe')) || runningPods[0];
-          setSrcNs(defSrc.namespace);
-          setSrcPod(defSrc.name);
+          // If launched from a Node/hostNetwork flow (initialReq.srcNode / srcIP), prefer a hostNetwork or probe Pod on that exact source node!
+          let defSrc = initialReq?.srcNode
+            ? runningPods.find((p) => p.nodeName === initialReq.srcNode && p.hostNetwork) ||
+              runningPods.find((p) => p.nodeName === initialReq.srcNode && p.namespace === 'calico-netdiag' && p.name.includes('probe')) ||
+              runningPods.find((p) => p.nodeName === initialReq.srcNode)
+            : undefined;
+          if (!defSrc) {
+            defSrc = baseList.find((p) => p.namespace === 'calico-netdiag' && p.name.includes('probe')) || baseList[0];
+          }
+          if (defSrc) {
+            setSrcNs(defSrc.namespace);
+            setSrcPod(defSrc.name);
+          }
         }
-        if (!initialReq?.dstName && !initialReq?.dstIP && runningPods.length > 1 && !dstName) {
-          const defSrc = runningPods.find((p) => p.namespace === 'calico-netdiag' && p.name.includes('probe')) || runningPods[0];
-          const defDst = runningPods.find((p) => p.nodeName !== defSrc.nodeName && p.name !== defSrc.name) || runningPods[1];
+        if (!initialReq?.dstName && !initialReq?.dstIP && baseList.length > 1 && !dstName) {
+          const defSrc = baseList.find((p) => p.namespace === 'calico-netdiag' && p.name.includes('probe')) || baseList[0];
+          const defDst = baseList.find((p) => p.nodeName !== defSrc.nodeName && p.name !== defSrc.name) || baseList[1];
           setDstNs(defDst.namespace);
           setDstName(defDst.name);
         }
@@ -82,14 +95,25 @@ export function TraceFlowPage({ initialReq, returnTopologyCtx, onReturnTopology 
   useEffect(() => {
     if (!initialReq) return;
     if (initialReq.srcNamespace) setSrcNs(initialReq.srcNamespace);
-    if (initialReq.srcPod) setSrcPod(initialReq.srcPod);
+    if (initialReq.srcPod) {
+      setSrcPod(initialReq.srcPod);
+    } else if (initialReq.srcNode && pods.length > 0) {
+      const nodePod =
+        pods.find((p) => p.nodeName === initialReq.srcNode && p.hostNetwork) ||
+        pods.find((p) => p.nodeName === initialReq.srcNode && p.namespace === 'calico-netdiag' && p.name.includes('probe')) ||
+        pods.find((p) => p.nodeName === initialReq.srcNode);
+      if (nodePod) {
+        setSrcNs(nodePod.namespace);
+        setSrcPod(nodePod.name);
+      }
+    }
     if (initialReq.targetType) setTargetType(initialReq.targetType);
     if (initialReq.dstNamespace) setDstNs(initialReq.dstNamespace);
     if (initialReq.dstName) setDstName(initialReq.dstName);
     if (initialReq.dstIP) setDstIP(initialReq.dstIP);
     if (initialReq.protocol) setProtocol(initialReq.protocol);
     if (initialReq.dstPort) setDstPort(initialReq.dstPort);
-  }, [initialReq]);
+  }, [initialReq, pods]);
 
   const namespaces = Array.from(new Set(pods.map((p) => p.namespace))).sort();
   const srcPodsInNs = pods.filter((p) => !srcNs || p.namespace === srcNs);
@@ -287,6 +311,21 @@ export function TraceFlowPage({ initialReq, returnTopologyCtx, onReturnTopology 
         </div>
       </div>
 
+      {/* Pinned Anomaly Tuple Context Banner (guarantees TraceFlow / Save Incident / Retest inspect the exact same 5-tuple) */}
+      {(initialReq?.pinnedFlowLabel || initialReq?.selectionReason) && (
+        <div className="px-3.5 py-2 rounded-xl bg-[#FFF8EE] dark:bg-[#251E17] border border-[#FAD4A1] dark:border-[#F08C18]/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2 py-0.5 rounded bg-[#F08C18] text-white text-[10px] font-bold">已固定排障连接</span>
+            {initialReq.pinnedFlowLabel && (
+              <span className="font-mono font-semibold text-[#201B18] dark:text-[#F5F0EA]">{initialReq.pinnedFlowLabel}</span>
+            )}
+          </div>
+          {initialReq.selectionReason && (
+            <span className="text-[11px] font-medium text-[#9E4A05] dark:text-[#FBB040]">{initialReq.selectionReason}</span>
+          )}
+        </div>
+      )}
+
       {/* TraceFlow Config Builder Bar */}
       <SectionCard className="p-3.5">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
@@ -317,7 +356,7 @@ export function TraceFlowPage({ initialReq, returnTopologyCtx, onReturnTopology 
               >
                 {srcPodsInNs.map((p) => (
                   <option key={p.name} value={p.name}>
-                    {p.name} ({p.ip})
+                    {p.name} ({p.ip}{p.hostNetwork ? ' · hostNet' : ''})
                   </option>
                 ))}
               </select>
@@ -379,7 +418,7 @@ export function TraceFlowPage({ initialReq, returnTopologyCtx, onReturnTopology 
                 >
                   {dstPodsInNs.map((p) => (
                     <option key={p.name} value={p.name}>
-                      {p.name} ({p.ip} · {p.nodeName})
+                      {p.name} ({p.ip} · {p.nodeName}{p.hostNetwork ? ' · hostNet' : ''})
                     </option>
                   ))}
                 </select>

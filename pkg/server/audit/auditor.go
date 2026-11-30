@@ -167,15 +167,23 @@ func (a *Auditor) RunKernelAudit(ctx context.Context) *model.ClusterKernelAuditR
 				if state == "" {
 					state = bp.State
 				}
+				peerASN := bgpCfg.ASNumber
+				if bp.PeerASN > 0 {
+					peerASN = bp.PeerASN
+				}
 				bgpNeighbors = append(bgpNeighbors, model.BGPPeerSummary{
-					Name:       bp.Name,
-					SourceNode: n.Name,
-					PeerIP:     bp.PeerIP,
-					PeerNode:   nodeIPToName[bp.PeerIP],
-					ASNumber:   bgpCfg.ASNumber,
-					Scope:      scope,
-					State:      state,
-					Since:      bp.Since,
+					Name:           bp.Name,
+					SourceNode:     n.Name,
+					PeerIP:         bp.PeerIP,
+					PeerNode:       nodeIPToName[bp.PeerIP],
+					ASNumber:       peerASN,
+					Scope:          scope,
+					State:          state,
+					Since:          bp.Since,
+					RouteCount:     bp.ImportedRoutes,
+					ImportedRoutes: bp.ImportedRoutes,
+					ExportedRoutes: bp.ExportedRoutes,
+					LastError:      bp.LastError,
 				})
 			}
 		}

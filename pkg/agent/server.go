@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -21,6 +22,7 @@ import (
 // Server exposes internal HTTP & WebSocket endpoints on the Node Agent for the Control Plane Server.
 type Server struct {
 	nodeName  string
+	authToken string
 	telemetry *telemetry.Engine
 	upgrader  websocket.Upgrader
 }
@@ -29,6 +31,7 @@ type Server struct {
 func NewServer(nodeName string, eng *telemetry.Engine) *Server {
 	return &Server{
 		nodeName:  nodeName,
+		authToken: strings.TrimSpace(os.Getenv("AGENT_AUTH_TOKEN")),
 		telemetry: eng,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
@@ -40,20 +43,33 @@ func NewServer(nodeName string, eng *telemetry.Engine) *Server {
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
-	mux.HandleFunc("/api/dataplane/host", s.handleHostDataplane)
-	mux.HandleFunc("/api/dataplane/pod", s.handlePodDataplane)
-	mux.HandleFunc("/api/dataplane/pod-sockets", s.handlePodSockets)
-	mux.HandleFunc("/api/dataplane/kubeproxy", s.handleKubeProxyLookup)
-	mux.HandleFunc("/api/dataplane/kernel-audit", s.handleKernelAudit)
-	mux.HandleFunc("/api/dataplane/routes", s.handleHostRoutes)
-	mux.HandleFunc("/api/diag/traceflow", s.handleTraceFlow)
-	mux.HandleFunc("/api/diag/pmtud", s.handlePMTUD)
-	mux.HandleFunc("/api/diag/tcp-handshake", s.handleTCPHandshake)
-	mux.HandleFunc("/api/diag/http-probe", s.handleHTTPProbe)
-	mux.HandleFunc("/api/diag/tcpdump", s.handleTCPDumpWS)
-	mux.HandleFunc("/api/diag/pcap/", s.handlePcapDownload)
-	mux.HandleFunc("/api/diag/tcp-check", s.handleHostTCPCheck)
+	mux.HandleFunc("/api/dataplane/host", s.requireAuth(s.handleHostDataplane))
+	mux.HandleFunc("/api/dataplane/pod", s.requireAuth(s.handlePodDataplane))
+	mux.HandleFunc("/api/dataplane/pod-sockets", s.requireAuth(s.handlePodSockets))
+	mux.HandleFunc("/api/dataplane/kubeproxy", s.requireAuth(s.handleKubeProxyLookup))
+	mux.HandleFunc("/api/dataplane/kernel-audit", s.requireAuth(s.handleKernelAudit))
+	mux.HandleFunc("/api/dataplane/routes", s.requireAuth(s.handleHostRoutes))
+	mux.HandleFunc("/api/diag/traceflow", s.requireAuth(s.handleTraceFlow))
+	mux.HandleFunc("/api/diag/pmtud", s.requireAuth(s.handlePMTUD))
+	mux.HandleFunc("/api/diag/tcp-handshake", s.requireAuth(s.handleTCPHandshake))
+	mux.HandleFunc("/api/diag/http-probe", s.requireAuth(s.handleHTTPProbe))
+	mux.HandleFunc("/api/diag/tcpdump", s.requireAuth(s.handleTCPDumpWS))
+	mux.HandleFunc("/api/diag/pcap/", s.requireAuth(s.handlePcapDownload))
+	mux.HandleFunc("/api/diag/tcp-check", s.requireAuth(s.handleHostTCPCheck))
 	return mux
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.authToken != "" {
+			got := strings.TrimSpace(r.Header.Get("X-Calico-Plumber-Token"))
+			if subtle.ConstantTimeCompare([]byte(got), []byte(s.authToken)) != 1 {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized agent request"})
+				return
+			}
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {

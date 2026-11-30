@@ -3,12 +3,14 @@ package diag
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +34,27 @@ var (
 	pcapMu  sync.Mutex
 )
 
+// IsTCPDumpDisabled reports whether packet capture is disabled via customer safety policy.
+func IsTCPDumpDisabled() bool {
+	for _, k := range []string{"DISABLE_TCPDUMP", "DIAG_LITE_MODE"} {
+		v := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
+		if v == "1" || v == "true" || v == "yes" {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultSnapLen() int {
+	if v := strings.TrimSpace(os.Getenv("TCPDUMP_SNAPLEN")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 64 && n <= 65535 {
+			return n
+		}
+	}
+	// Default 128B: captures L2 + IP + TCP/UDP options + DNS headers without recording business payloads.
+	return 128
+}
+
 // RunTCPDump streams parsed PacketFrames to emitFn while simultaneously saving a downloadable .pcap file.
 func RunTCPDump(
 	ctx context.Context,
@@ -39,6 +62,10 @@ func RunTCPDump(
 	req model.TCPDumpRequest,
 	emitFn func(model.TCPDumpControlMessage) error,
 ) error {
+	if IsTCPDumpDisabled() {
+		return fmt.Errorf("当前集群已开启安全只读模式（DISABLE_TCPDUMP=true），在线抓包已禁用")
+	}
+
 	select {
 	case dumpSem <- struct{}{}:
 		defer func() { <-dumpSem }()
@@ -53,7 +80,7 @@ func RunTCPDump(
 		req.DurationSec = 30
 	}
 	if req.SnapLen <= 0 || req.SnapLen > 65535 {
-		req.SnapLen = 256
+		req.SnapLen = defaultSnapLen()
 	}
 
 	// Resolve capture target interface and netns
@@ -63,7 +90,7 @@ func RunTCPDump(
 		target = "pod:eth0"
 	}
 
-	hostInfo := dataplane.InspectHost("")
+	hostInfo := dataplane.InspectHostCached("")
 	switch {
 	case strings.HasPrefix(target, "pod:"):
 		info, err := netns.LocatePod(podUID, podIP)
@@ -107,7 +134,7 @@ func RunTCPDump(
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(req.DurationSec)*time.Second)
 	defer cancel()
 
-	// Build tcpdump command safely (no shell expansion!)
+	// Build tcpdump command safely (no shell expansion, and "--" prevents getopt flag injection such as -z/-w/-r!)
 	tcpdumpArgs := []string{
 		"-i", iface,
 		"-nn", "-U",
@@ -116,8 +143,12 @@ func RunTCPDump(
 		"-w", "-",
 	}
 	if f := strings.TrimSpace(req.BPFFilter); f != "" {
-		// Pass filter expression tokens safely as args (tcpdump joins remaining args into BPF filter)
-		tcpdumpArgs = append(tcpdumpArgs, strings.Fields(f)...)
+		if strings.ContainsAny(f, "\x00\r\n") {
+			return fmt.Errorf("invalid characters in BPF filter")
+		}
+		// "--" terminates CLI option parsing in tcpdump/getopt so filter tokens starting with "-" cannot inject flags,
+		// while passing the full expression preserves parenthesized filters like "tcp and (port 80 or port 443)".
+		tcpdumpArgs = append(tcpdumpArgs, "--", f)
 	}
 
 	var cmd *exec.Cmd
@@ -194,6 +225,9 @@ func RunTCPDump(
 
 // GetPcapFilePath returns a safe validated path for downloading a saved .pcap file.
 func GetPcapFilePath(captureID string) (string, error) {
+	if IsTCPDumpDisabled() {
+		return "", fmt.Errorf("tcpdump disabled")
+	}
 	if len(captureID) < 6 || len(captureID) > 32 {
 		return "", fmt.Errorf("invalid captureId")
 	}
@@ -271,8 +305,16 @@ func decodePacketFrame(
 		frame.SrcPort = uint16(tcp.SrcPort)
 		frame.DstPort = uint16(tcp.DstPort)
 		frame.TCPFlags = formatTCPFlags(tcp)
-		frame.Info = fmt.Sprintf("%d → %d [%s] Seq=%d Ack=%d Win=%d Len=%d",
-			tcp.SrcPort, tcp.DstPort, frame.TCPFlags, tcp.Seq, tcp.Ack, tcp.Window, len(tcp.Payload))
+		tsPart := ""
+		if tsVal, tsEcr, ok := extractTCPTimestamp(tcp); ok {
+			if tsEcr > 0 {
+				tsPart = fmt.Sprintf(" TSval=%d TSecr=%d", tsVal, tsEcr)
+			} else {
+				tsPart = fmt.Sprintf(" TSval=%d", tsVal)
+			}
+		}
+		frame.Info = fmt.Sprintf("%d → %d [%s]%s Seq=%d Ack=%d Win=%d Len=%d",
+			tcp.SrcPort, tcp.DstPort, frame.TCPFlags, tsPart, tcp.Seq, tcp.Ack, tcp.Window, len(tcp.Payload))
 		return frame
 	}
 	if udpL := pkt.Layer(layers.LayerTypeUDP); udpL != nil {
@@ -311,6 +353,16 @@ func decodePacketFrame(
 		frame.Info = fmt.Sprintf("%s %s → %s len=%d", frame.Protocol, frame.SrcIP, frame.DstIP, frame.Length)
 	}
 	return frame
+}
+
+func extractTCPTimestamp(tcp *layers.TCP) (tsVal, tsEcr uint32, ok bool) {
+	for _, opt := range tcp.Options {
+		if opt.OptionType == layers.TCPOptionKindTimestamps && len(opt.OptionData) >= 8 {
+			return binary.BigEndian.Uint32(opt.OptionData[0:4]),
+				binary.BigEndian.Uint32(opt.OptionData[4:8]), true
+		}
+	}
+	return 0, 0, false
 }
 
 func formatHexDump(data []byte, limit int) string {

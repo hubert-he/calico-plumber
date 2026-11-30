@@ -15,6 +15,9 @@ import (
 	"calico-netdiag/pkg/k8s"
 	"calico-netdiag/pkg/model"
 	"calico-netdiag/pkg/server/agentclient"
+
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 )
 
 // Orchestrator coordinates multi-node live packet TraceFlows and stores recent history.
@@ -85,38 +88,84 @@ func (o *Orchestrator) Run(ctx context.Context, req model.TraceFlowRequest) (*mo
 		targetHostNet  bool
 	)
 
-	populateServiceBackends := func(svcPort int, svcPorts []struct {
-		port       int
-		targetPort int
-	}, sliceAddrs []string, slicePort int) {
-		for _, sp := range svcPorts {
-			if sp.port == svcPort && sp.targetPort > 0 {
-				backendPort = sp.targetPort
+	extractServiceBackends := func(svc *corev1.Service, slices []*discoveryv1.EndpointSlice, svcPort int, proto string) {
+		var matchedSP *corev1.ServicePort
+		for i := range svc.Spec.Ports {
+			sp := &svc.Spec.Ports[i]
+			spProto := string(sp.Protocol)
+			if spProto == "" {
+				spProto = "TCP"
+			}
+			if int(sp.Port) == svcPort && (proto == "" || strings.EqualFold(spProto, proto)) {
+				matchedSP = sp
 				break
 			}
 		}
-		if backendPort == 0 && slicePort > 0 {
-			backendPort = slicePort
-		}
-		for _, addr := range sliceAddrs {
-			if addr == "" {
-				continue
-			}
-			backendIPs = append(backendIPs, addr)
-			if bp, bb, ok := o.k8sStore.GetPodByIP(addr); ok {
-				backendNodes[addr] = bb.NodeName
-				if bp.Spec.HostNetwork {
-					backendHostNet[addr] = true
-				} else {
-					backendUIDs[addr] = string(bp.UID)
+		if matchedSP == nil {
+			for i := range svc.Spec.Ports {
+				if int(svc.Spec.Ports[i].Port) == svcPort {
+					matchedSP = &svc.Spec.Ports[i]
+					break
 				}
-			} else if rid := o.k8sStore.ResolveIP(addr, 0); rid.Kind == "Node" && rid.NodeName != "" {
-				backendNodes[addr] = rid.NodeName
-				backendHostNet[addr] = true
 			}
+		}
+		if matchedSP != nil && matchedSP.TargetPort.IntVal > 0 {
+			backendPort = int(matchedSP.TargetPort.IntVal)
+		}
+
+		seenAddr := make(map[string]bool)
+		for _, sl := range slices {
+			// Accurately resolve named targetPorts (e.g. targetPort: "http-metrics") by matching ServicePort.Name + Protocol
+			if backendPort == 0 && matchedSP != nil {
+				for _, epPort := range sl.Ports {
+					if epPort.Port == nil {
+						continue
+					}
+					epProto := "TCP"
+					if epPort.Protocol != nil && *epPort.Protocol != "" {
+						epProto = string(*epPort.Protocol)
+					}
+					if matchedSP.Name != "" && epPort.Name != nil && *epPort.Name == matchedSP.Name && strings.EqualFold(epProto, proto) {
+						backendPort = int(*epPort.Port)
+						break
+					}
+					if matchedSP.TargetPort.StrVal != "" && epPort.Name != nil && *epPort.Name == matchedSP.TargetPort.StrVal {
+						backendPort = int(*epPort.Port)
+						break
+					}
+				}
+			}
+			if backendPort == 0 && len(svc.Spec.Ports) <= 1 && len(sl.Ports) > 0 && sl.Ports[0].Port != nil {
+				backendPort = int(*sl.Ports[0].Port)
+			}
+			for _, ep := range sl.Endpoints {
+				if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
+					continue
+				}
+				for _, addr := range ep.Addresses {
+					if addr == "" || seenAddr[addr] {
+						continue
+					}
+					seenAddr[addr] = true
+					backendIPs = append(backendIPs, addr)
+					if bp, bb, ok := o.k8sStore.GetPodByIP(addr); ok {
+						backendNodes[addr] = bb.NodeName
+						if bp.Spec.HostNetwork {
+							backendHostNet[addr] = true
+						} else {
+							backendUIDs[addr] = string(bp.UID)
+						}
+					} else if rid := o.k8sStore.ResolveIP(addr, 0); rid.Kind == "Node" && rid.NodeName != "" {
+						backendNodes[addr] = rid.NodeName
+						backendHostNet[addr] = true
+					}
+				}
+			}
+		}
+		if backendPort == 0 && svcPort > 0 {
+			backendPort = svcPort
 		}
 		if len(backendIPs) > 0 {
-			// Prefer a backend on a remote node for cross-node arming if present; else local node.
 			for _, bip := range backendIPs {
 				if bn := backendNodes[bip]; bn != "" && bn != srcBrief.NodeName {
 					dstNode = bn
@@ -128,7 +177,6 @@ func (o *Orchestrator) Run(ctx context.Context, req model.TraceFlowRequest) (*mo
 				dstNode = backendNodes[backendIPs[0]]
 				dstPodUID = backendUIDs[backendIPs[0]]
 			}
-			// Mark targetHostNet if all discovered backends run on hostNetwork / Node IP (e.g. default/kubernetes)
 			allHostNet := true
 			for _, bip := range backendIPs {
 				if !backendHostNet[bip] {
@@ -168,30 +216,7 @@ func (o *Orchestrator) Run(ctx context.Context, req model.TraceFlowRequest) (*mo
 		if req.DstPort == 0 && len(svc.Spec.Ports) > 0 {
 			req.DstPort = int(svc.Spec.Ports[0].Port)
 		}
-		var spList []struct {
-			port       int
-			targetPort int
-		}
-		for _, sp := range svc.Spec.Ports {
-			spList = append(spList, struct {
-				port       int
-				targetPort int
-			}{port: int(sp.Port), targetPort: int(sp.TargetPort.IntVal)})
-		}
-		var addrs []string
-		slicePort := 0
-		for _, sl := range slices {
-			if slicePort == 0 && len(sl.Ports) > 0 && sl.Ports[0].Port != nil {
-				slicePort = int(*sl.Ports[0].Port)
-			}
-			for _, ep := range sl.Endpoints {
-				if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
-					continue
-				}
-				addrs = append(addrs, ep.Addresses...)
-			}
-		}
-		populateServiceBackends(req.DstPort, spList, addrs, slicePort)
+		extractServiceBackends(svc, slices, req.DstPort, req.Protocol)
 		dstIdentity = model.EndpointIdentity{
 			IP:          dstIP,
 			Port:        uint16(req.DstPort),
@@ -249,30 +274,7 @@ func (o *Orchestrator) Run(ctx context.Context, req model.TraceFlowRequest) (*mo
 				if req.DstPort == 0 && len(svc.Spec.Ports) > 0 {
 					req.DstPort = int(svc.Spec.Ports[0].Port)
 				}
-				var spList []struct {
-					port       int
-					targetPort int
-				}
-				for _, sp := range svc.Spec.Ports {
-					spList = append(spList, struct {
-						port       int
-						targetPort int
-					}{port: int(sp.Port), targetPort: int(sp.TargetPort.IntVal)})
-				}
-				var addrs []string
-				slicePort := 0
-				for _, sl := range slices {
-					if slicePort == 0 && len(sl.Ports) > 0 && sl.Ports[0].Port != nil {
-						slicePort = int(*sl.Ports[0].Port)
-					}
-					for _, ep := range sl.Endpoints {
-						if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
-							continue
-						}
-						addrs = append(addrs, ep.Addresses...)
-					}
-				}
-				populateServiceBackends(req.DstPort, spList, addrs, slicePort)
+				extractServiceBackends(svc, slices, req.DstPort, req.Protocol)
 			}
 		} else {
 			isExternal = true
@@ -301,13 +303,16 @@ func (o *Orchestrator) Run(ctx context.Context, req model.TraceFlowRequest) (*mo
 		encapMode = meta.EncapMode
 	}
 
+	vxlanPort := o.k8sStore.VXLANPort()
+
 	// 3. Coordinate Source & Destination Node Agents concurrently
 	var (
-		srcResp *model.AgentTraceCaptureResponse
-		dstResp *model.AgentTraceCaptureResponse
-		srcErr  error
-		dstErr  error
-		wg      sync.WaitGroup
+		srcResp    *model.AgentTraceCaptureResponse
+		dstResp    *model.AgentTraceCaptureResponse
+		dstRespMap = make(map[string]*model.AgentTraceCaptureResponse)
+		dstMapMu   sync.Mutex
+		srcErr     error
+		wg         sync.WaitGroup
 	)
 
 	if !crossNode && dstNode == srcBrief.NodeName && !isExternal {
@@ -334,40 +339,83 @@ func (o *Orchestrator) Run(ctx context.Context, req model.TraceFlowRequest) (*mo
 			TimeoutMs:   req.TimeoutMs,
 			Inject:      true,
 			EncapMode:   string(encapMode),
+			VXLANPort:   vxlanPort,
+			PeerNodeIP:  srcBrief.HostIP,
 		})
 	} else {
-		// Cross-node or External trace
+		// Cross-node or External trace: for multi-node Services, arm up to 6 distinct remote backend nodes
+		// concurrently so whichever replica kube-proxy DNAT randomly selects is wire-captured on the destination node!
 		if crossNode {
-			peerIP := dstIP
+			var remoteNodes []string
+			seenRemote := make(map[string]bool)
 			if isService {
 				for _, bip := range backendIPs {
-					if backendNodes[bip] == dstNode {
-						peerIP = bip
-						break
+					bn := backendNodes[bip]
+					if bn != "" && bn != srcBrief.NodeName && !seenRemote[bn] {
+						seenRemote[bn] = true
+						remoteNodes = append(remoteNodes, bn)
+						if len(remoteNodes) >= 6 {
+							break
+						}
 					}
 				}
+			} else if dstNode != "" {
+				remoteNodes = []string{dstNode}
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				dstResp, dstErr = o.agents.RunTraceCapture(ctx, dstNode, model.AgentTraceCaptureRequest{
-					TraceID:     traceID,
-					Role:        "dest",
-					PodUID:      dstPodUID,
-					PodIP:       peerIP,
-					SrcIP:       srcBrief.IP,
-					DstIP:       dstIP,
-					BackendIPs:  backendIPs,
-					Protocol:    req.Protocol,
-					SrcPort:     srcPort,
-					DstPort:     req.DstPort,
-					BackendPort: backendPort,
-					ICMPID:      icmpID,
-					TimeoutMs:   req.TimeoutMs + 400,
-					Inject:      false,
-					EncapMode:   string(encapMode),
-				})
-			}()
+
+			for _, candNode := range remoteNodes {
+				cNode := candNode
+				cPeerIP := dstIP
+				cPodUID := dstPodUID
+				if isService {
+					for _, bip := range backendIPs {
+						if backendNodes[bip] == cNode {
+							cPeerIP = bip
+							cPodUID = backendUIDs[bip]
+							break
+						}
+					}
+				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					resp, err := o.agents.RunTraceCapture(ctx, cNode, model.AgentTraceCaptureRequest{
+						TraceID:     traceID,
+						Role:        "dest",
+						PodUID:      cPodUID,
+						PodIP:       cPeerIP,
+						SrcIP:       srcBrief.IP,
+						DstIP:       dstIP,
+						BackendIPs:  backendIPs,
+						Protocol:    req.Protocol,
+						SrcPort:     srcPort,
+						DstPort:     req.DstPort,
+						BackendPort: backendPort,
+						ICMPID:      icmpID,
+						TimeoutMs:   req.TimeoutMs + 400,
+						Inject:      false,
+						EncapMode:   string(encapMode),
+						VXLANPort:   vxlanPort,
+						PeerNodeIP:  srcBrief.HostIP,
+					})
+					if err == nil && resp != nil {
+						dstMapMu.Lock()
+						dstRespMap[cNode] = resp
+						dstMapMu.Unlock()
+					}
+				}()
+			}
+		}
+
+		// Determine if Service also has local same-node backends so source agent can arm local cali* veths too
+		srcRole := "source"
+		if isService {
+			for _, bip := range backendIPs {
+				if backendNodes[bip] == srcBrief.NodeName {
+					srcRole = "source" // traceflow.go already arms up to 4 local BackendIPs' cali* veths!
+					break
+				}
+			}
 		}
 
 		wg.Add(1)
@@ -375,7 +423,7 @@ func (o *Orchestrator) Run(ctx context.Context, req model.TraceFlowRequest) (*mo
 			defer wg.Done()
 			srcResp, srcErr = o.agents.RunTraceCapture(ctx, srcBrief.NodeName, model.AgentTraceCaptureRequest{
 				TraceID:     traceID,
-				Role:        "source",
+				Role:        srcRole,
 				PodUID:      string(srcPodObj.UID),
 				PodIP:       srcBrief.IP,
 				SrcIP:       srcBrief.IP,
@@ -389,24 +437,35 @@ func (o *Orchestrator) Run(ctx context.Context, req model.TraceFlowRequest) (*mo
 				TimeoutMs:   req.TimeoutMs,
 				Inject:      true,
 				EncapMode:   string(encapMode),
+				VXLANPort:   vxlanPort,
 			})
 		}()
 		wg.Wait()
+		dstResp = dstRespMap[dstNode]
 	}
 
 	if srcErr != nil {
 		return nil, fmt.Errorf("source node trace failed (%s): %w", srcBrief.NodeName, srcErr)
 	}
-	_ = dstErr
 
 	// Reconcile actual DNAT backend chosen by kube-proxy on multi-replica Services
 	if isService {
 		actualIP := srcResp.TranslatedDstIP
-		if actualIP == "" && dstResp != nil {
-			actualIP = dstResp.TranslatedDstIP
-			if actualIP != "" {
-				srcResp.TranslatedDstIP = actualIP
-				srcResp.TranslatedPort = dstResp.TranslatedPort
+		if actualIP == "" {
+			// Check if any armed remote node actually observed a forward packet
+			for cNode, r := range dstRespMap {
+				if r.TranslatedDstIP != "" {
+					actualIP = r.TranslatedDstIP
+					srcResp.TranslatedDstIP = actualIP
+					srcResp.TranslatedPort = r.TranslatedPort
+					dstNode = cNode
+					dstResp = r
+					break
+				}
+				if len(r.CapturedPackets) > 0 {
+					dstNode = cNode
+					dstResp = r
+				}
 			}
 		}
 		if actualIP != "" {
@@ -416,8 +475,9 @@ func (o *Orchestrator) Run(ctx context.Context, req model.TraceFlowRequest) (*mo
 					crossNode = false
 					dstNode = srcBrief.NodeName
 					dstResp = nil
-				} else if actualNode != dstNode {
+				} else {
 					dstNode = actualNode
+					dstResp = dstRespMap[actualNode]
 				}
 			}
 		}

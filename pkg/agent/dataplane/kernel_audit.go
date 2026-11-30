@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -237,8 +236,7 @@ func ParseConntrackStat(raw string, out *model.ConntrackStats) {
 }
 
 func inspectCalicoNATDetail() (natOutgoing bool, randomFully bool) {
-	cmd := exec.Command("iptables-save", "-t", "nat")
-	b, err := cmd.Output()
+	b, err := RunIptablesSave("nat")
 	if err != nil {
 		return CheckCalicoNATOutgoing(), false
 	}

@@ -21,6 +21,7 @@ type AgentFlowSample struct {
 	RTTMaxUs       uint32              `json:"rttMaxUs"`
 	RTTSamples     uint32              `json:"rttSamples"`
 	Retransmits    uint32              `json:"retransmits"`
+	SynRetransmits uint32              `json:"synRetransmits,omitempty"`
 	Resets         uint32              `json:"resets"`
 	State          string              `json:"state,omitempty"`
 	IntervalSec    float64             `json:"intervalSec"`
@@ -78,6 +79,8 @@ type EnrichedFlow struct {
 	LatencyP95Ms  float64             `json:"latencyP95Ms"`
 	LatencyMaxMs  float64             `json:"latencyMaxMs"`
 	Retransmits   uint64              `json:"retransmits"`
+	SynRetransmits  uint64            `json:"synRetransmits,omitempty"`
+	DataRetransmits uint64            `json:"dataRetransmits,omitempty"`
 	Resets        uint64              `json:"resets"`
 	Connections   int                 `json:"connections"`
 	State         string              `json:"state,omitempty"`
@@ -150,6 +153,8 @@ type TopologyEdge struct {
 	LatencyP95Ms   float64        `json:"latencyP95Ms"`
 	LatencyMaxMs   float64        `json:"latencyMaxMs"`
 	Retransmits    uint64         `json:"retransmits"`
+	SynRetransmits  uint64        `json:"synRetransmits,omitempty"`
+	DataRetransmits uint64        `json:"dataRetransmits,omitempty"`
 	Resets         uint64         `json:"resets"`
 	FlowCount      int            `json:"flowCount"`
 	CrossNode      bool           `json:"crossNode"`

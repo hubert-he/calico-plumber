@@ -26,13 +26,18 @@ struct flow_metrics {
 	__u32 srtt_samples;
 	__u32 srtt_max_us;
 	__u32 retransmits;
+	__u32 syn_retransmits;
 	__u32 resets;
-	__u64 last_seen_ns;
+	__u32 rtt_seq;
 };
 
+/*
+ * Single-slot RCU LRU hash (avoiding 240x possible_cpus bloat on KVM/SMTX OS VMs with hotplug CPU tables)
+ * combined with lockless non-atomic increments and sampled RTT on hot kprobes.
+ */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 65536);
+	__uint(max_entries, 16384);
 	__type(key, struct flow_key);
 	__type(value, struct flow_metrics);
 } flow_stats SEC(".maps");
@@ -77,7 +82,6 @@ static __always_inline struct flow_metrics *get_or_init_metrics(struct flow_key 
 	if (m)
 		return m;
 	struct flow_metrics init = {};
-	init.last_seen_ns = bpf_ktime_get_ns();
 	bpf_map_update_elem(&flow_stats, key, &init, BPF_NOEXIST);
 	return bpf_map_lookup_elem(&flow_stats, key);
 }
@@ -94,9 +98,8 @@ int BPF_KPROBE(kprobe_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t s
 	if (!m)
 		return 0;
 
-	__sync_fetch_and_add(&m->tx_bytes, (__u64)size);
-	__sync_fetch_and_add(&m->tx_packets, 1);
-	m->last_seen_ns = bpf_ktime_get_ns();
+	m->tx_bytes += (__u64)size;
+	m->tx_packets += 1;
 	return 0;
 }
 
@@ -112,9 +115,8 @@ int BPF_KPROBE(kprobe_tcp_cleanup_rbuf, struct sock *sk, int copied) {
 	if (!m)
 		return 0;
 
-	__sync_fetch_and_add(&m->rx_bytes, (__u64)copied);
-	__sync_fetch_and_add(&m->rx_packets, 1);
-	m->last_seen_ns = bpf_ktime_get_ns();
+	m->rx_bytes += (__u64)copied;
+	m->rx_packets += 1;
 	return 0;
 }
 
@@ -126,20 +128,24 @@ int BPF_KPROBE(kprobe_tcp_rcv_established, struct sock *sk, struct sk_buff *skb)
 	if (fill_key_from_sock(sk, IPPROTO_TCP, &key) < 0)
 		return 0;
 
+	struct flow_metrics *m = get_or_init_metrics(&key);
+	if (!m)
+		return 0;
+
+	/* Sample smoothed RTT on first packet and every 8th established packet on this CPU */
+	m->rtt_seq += 1;
+	if (m->srtt_samples != 0 && (m->rtt_seq & 0x7) != 0)
+		return 0;
+
 	struct tcp_sock *tp = (struct tcp_sock *)sk;
 	__u32 srtt = BPF_CORE_READ(tp, srtt_us) >> 3;
 	if (srtt == 0)
 		return 0;
 
-	struct flow_metrics *m = get_or_init_metrics(&key);
-	if (!m)
-		return 0;
-
-	__sync_fetch_and_add(&m->srtt_us_sum, (__u64)srtt);
-	__sync_fetch_and_add(&m->srtt_samples, 1);
+	m->srtt_us_sum += (__u64)srtt;
+	m->srtt_samples += 1;
 	if (srtt > m->srtt_max_us)
 		m->srtt_max_us = srtt;
-	m->last_seen_ns = bpf_ktime_get_ns();
 	return 0;
 }
 
@@ -155,8 +161,12 @@ int BPF_KPROBE(kprobe_tcp_retransmit_skb, struct sock *sk) {
 	if (!m)
 		return 0;
 
-	__sync_fetch_and_add(&m->retransmits, 1);
-	m->last_seen_ns = bpf_ktime_get_ns();
+	__u8 state = BPF_CORE_READ(sk, __sk_common.skc_state);
+	m->retransmits += 1;
+	/* TCP_SYN_SENT = 2, TCP_SYN_RECV = 3 */
+	if (state == 2 || state == 3) {
+		m->syn_retransmits += 1;
+	}
 	return 0;
 }
 
@@ -172,8 +182,7 @@ int BPF_KPROBE(kprobe_tcp_reset, struct sock *sk) {
 	if (!m)
 		return 0;
 
-	__sync_fetch_and_add(&m->resets, 1);
-	m->last_seen_ns = bpf_ktime_get_ns();
+	m->resets += 1;
 	return 0;
 }
 
@@ -217,9 +226,8 @@ int BPF_KPROBE(kprobe_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t l
 	if (!m)
 		return 0;
 
-	__sync_fetch_and_add(&m->tx_bytes, (__u64)len);
-	__sync_fetch_and_add(&m->tx_packets, 1);
-	m->last_seen_ns = bpf_ktime_get_ns();
+	m->tx_bytes += (__u64)len;
+	m->tx_packets += 1;
 	return 0;
 }
 
@@ -235,8 +243,7 @@ int BPF_KPROBE(kprobe_skb_consume_udp, struct sock *sk, struct sk_buff *skb, int
 	if (!m)
 		return 0;
 
-	__sync_fetch_and_add(&m->rx_bytes, (__u64)len);
-	__sync_fetch_and_add(&m->rx_packets, 1);
-	m->last_seen_ns = bpf_ktime_get_ns();
+	m->rx_bytes += (__u64)len;
+	m->rx_packets += 1;
 	return 0;
 }

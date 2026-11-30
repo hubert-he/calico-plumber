@@ -56,16 +56,22 @@ func (s *Store) IngestHealthReport(rep *model.GlobalHealthReport) {
 	}
 
 	activeFailKeys := make(map[string]bool)
+	type reportedPort struct {
+		svc model.ServiceHealthDetail
+		pc  model.ServicePortHealth
+	}
+	reportedByKey := make(map[string]reportedPort)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	for _, svc := range rep.ServiceBackends.Services {
 		for _, pc := range svc.PortChecks {
+			key := fmt.Sprintf("svc_port|%s/%s:%d/%s", svc.Namespace, svc.Name, pc.ServicePort, pc.Protocol)
+			reportedByKey[key] = reportedPort{svc: svc, pc: pc}
 			if pc.Status != "broken" && pc.Status != "degraded" {
 				continue
 			}
-			key := fmt.Sprintf("svc_port|%s/%s:%d/%s", svc.Namespace, svc.Name, pc.ServicePort, pc.Protocol)
 			activeFailKeys[key] = true
 
 			var backendNames []string
@@ -98,6 +104,9 @@ func (s *Store) IngestHealthReport(rep *model.GlobalHealthReport) {
 				inc.FailureCount++
 				inc.Status = "active"
 				inc.RecoveredAt = nil
+				inc.RecoverySource = ""
+				inc.RecoveryTarget = ""
+				inc.RecoveryLatencyMs = 0
 				inc.RecoveryNarrative = ""
 				if pc.FailureKind != "" {
 					inc.FailureKind = pc.FailureKind
@@ -112,7 +121,7 @@ func (s *Store) IngestHealthReport(rep *model.GlobalHealthReport) {
 				inc.TargetBackendPod = firstPod
 				inc.TargetBackendIP = firstIP
 				inc.TargetBackendNode = firstNode
-				inc.Timeline = s.collectTimeline(inc.FirstSeenAt, now, inc.SrcNamespace, inc.TargetNamespace, inc.TargetService, inc.TargetBackendPod)
+				inc.Timeline, inc.OtherTimeline = s.collectTimelinePartitions(context.Background(), *inc, now)
 			} else {
 				s.seq++
 				id := fmt.Sprintf("inc-%s-%03d", now.Format("150405"), s.seq)
@@ -143,36 +152,86 @@ func (s *Store) IngestHealthReport(rep *model.GlobalHealthReport) {
 					Protocol:              pc.Protocol,
 					InitialResult:         pc.Status,
 					InitialStatus:         pc.Status,
+					InitialFailureKind:    pc.FailureKind,
 					InitialFailureSummary: cleanFailSummary,
 					InitialBackendState:   backendState,
+					InitialReadyBackends:  pc.ReadyBackends,
+					InitialTotalBackends:  pc.TotalBackends,
 					FailureKind:           pc.FailureKind,
 					FailureSummary:        cleanFailSummary,
 					InitialLatencyMs:      pc.ClusterIPLatencyMs,
 					InitialBackends:       backendNames,
 				}
-				inc.Timeline = s.collectTimeline(now, now, srcNS, svc.Namespace, svc.Name, firstPod)
+				inc.Timeline, inc.OtherTimeline = s.collectTimelinePartitions(context.Background(), *inc, now)
 				s.incidents[id] = inc
 				s.byKey[key] = id
 			}
 		}
 	}
 
-	// Mark previously active service_port incidents that are no longer failing as recovered/intermittent
+	// Evaluate previously active/pending_verify service_port incidents against evidence matching the original failure
+	isSingleRecheck := rep.CheckMode == "single_recheck"
 	for key, id := range s.byKey {
 		if !strings.HasPrefix(key, "svc_port|") || activeFailKeys[key] {
 			continue
 		}
-		if inc, ok := s.incidents[id]; ok && inc.Status == "active" {
-			recTime := now
-			inc.RecoveredAt = &recTime
-			if inc.FailureCount > 1 {
-				inc.Status = "intermittent"
-			} else {
-				inc.Status = "recovered"
-			}
-			inc.Timeline = s.collectTimeline(inc.FirstSeenAt, now, inc.SrcNamespace, inc.TargetNamespace, inc.TargetService, inc.TargetBackendPod)
-			inc.RecoveryNarrative = BuildRecoveryNarrative(*inc)
+		inc, ok := s.incidents[id]
+		if !ok || (inc.Status != "active" && inc.Status != "pending_verify") {
+			continue
 		}
+		rp, seenInReport := reportedByKey[key]
+		if !seenInReport && isSingleRecheck {
+			continue
+		}
+
+		// Clean up historical false-positive incidents if port is now recognized as an expected_closed compatibility port
+		if seenInReport && rp.pc.Status == "expected_closed" {
+			delete(s.incidents, id)
+			delete(s.byKey, key)
+			continue
+		}
+
+		// Require matching recovery proof: if the initial failure was an active TCP connection failure (refused/timeout/dnat),
+		// passive EndpointSlice Ready alone NEVER counts as recovered -> mark "pending_verify" ("后端就绪，端口待复核").
+		needsActivePortProof := inc.InitialFailureKind != "not_ready_backends"
+		if seenInReport && rp.pc.Status == "untested" && needsActivePortProof {
+			inc.Status = "pending_verify"
+			inc.Timeline, inc.OtherTimeline = s.collectTimelinePartitions(context.Background(), *inc, now)
+			inc.RecoveryNarrative = BuildRecoveryNarrative(*inc)
+			continue
+		}
+
+		// Either actively verified healthy (rp.pc.Status == "healthy"), NotReady-only degraded port now all Ready, or Service deleted
+		recTime := now
+		inc.RecoveredAt = &recTime
+		if inc.FailureCount > 1 {
+			inc.Status = "intermittent"
+		} else {
+			inc.Status = "recovered"
+		}
+		if seenInReport && rp.pc.Status == "healthy" {
+			srcDesc := strings.TrimSpace(rp.pc.ProbeSource)
+			if srcDesc == "" && rp.pc.ProbeSourcePod != "" {
+				srcDesc = rp.pc.ProbeSourcePod
+			}
+			targetAddr := rp.svc.ClusterIP
+			if targetAddr == "" || targetAddr == "None" {
+				if len(rp.pc.Backends) > 0 {
+					targetAddr = rp.pc.Backends[0].PodIP
+				} else {
+					targetAddr = rp.svc.Namespace + "/" + rp.svc.Name
+				}
+			}
+			lat := rp.pc.ClusterIPLatencyMs
+			if lat <= 0 && len(rp.pc.Backends) > 0 {
+				lat = rp.pc.Backends[0].LatencyMs
+			}
+			inc.RecoverySource = srcDesc
+			inc.RecoveryTarget = fmt.Sprintf("%s:%d/%s", targetAddr, rp.pc.ServicePort, rp.pc.Protocol)
+			inc.RecoveryLatencyMs = lat
+		}
+		inc.Timeline, inc.OtherTimeline = s.collectTimelinePartitions(context.Background(), *inc, now)
+		inc.RecoveryNarrative = BuildRecoveryNarrative(*inc)
 	}
 
 	s.pruneLocked()
@@ -238,50 +297,68 @@ func (s *Store) CreateManual(req model.CreateIncidentRequest) model.IncidentSnap
 		FailureCount:          1,
 		SrcNamespace:          req.SrcNamespace,
 		SrcPod:                req.SrcPod,
+		SrcNode:               req.SrcNode,
+		SrcIP:                 req.SrcIP,
+		SrcPort:               req.SrcPort,
 		TargetNamespace:       req.TargetNamespace,
 		TargetService:         req.TargetService,
 		TargetClusterIP:       req.TargetClusterIP,
 		TargetBackendPod:      req.TargetBackendPod,
 		TargetBackendIP:       req.TargetBackendIP,
+		TargetBackendNode:     req.TargetBackendNode,
 		ServicePort:           req.ServicePort,
 		BackendPort:           req.BackendPort,
 		Protocol:              proto,
+		SelectionReason:       strings.TrimSpace(req.SelectionReason),
 		InitialResult:         "failed",
 		InitialStatus:         "failed",
+		InitialFailureKind:    req.FailureKind,
 		InitialFailureSummary: cleanManualSummary,
 		InitialBackendState:   fmt.Sprintf("端口 %d/%s · 记录后端 %d 个", req.ServicePort, proto, len(backends)),
+		InitialReadyBackends:  len(backends),
+		InitialTotalBackends:  len(backends),
 		FailureKind:           req.FailureKind,
 		FailureSummary:        cleanManualSummary,
 		InitialLatencyMs:      req.InitialLatencyMs,
 		InitialBackends:       backends,
 	}
-	inc.Timeline = s.collectTimeline(now, now, req.SrcNamespace, req.TargetNamespace, req.TargetService, req.TargetBackendPod)
+	inc.Timeline, inc.OtherTimeline = s.collectTimelinePartitions(context.Background(), *inc, now)
 	s.incidents[id] = inc
 	s.byKey[key] = id
 	s.pruneLocked()
 	return *inc
 }
 
-// List returns all captured incidents (newest LastSeenAt first) with refreshed timeline correlation.
+// List returns all captured incidents (active & pending_verify first, newest LastSeenAt first) with refreshed timeline correlation.
 func (s *Store) List(ctx context.Context) []model.IncidentSnapshot {
 	s.mu.RLock()
 	out := make([]model.IncidentSnapshot, 0, len(s.incidents))
 	for _, inc := range s.incidents {
 		cp := *inc
-		cp.Timeline = s.collectTimelineWithK8sEvents(ctx, inc.FirstSeenAt, inc.LastSeenAt, inc.SrcNamespace, inc.TargetNamespace, inc.TargetService, inc.TargetBackendPod)
-		if cp.Status == "recovered" || cp.Status == "intermittent" {
+		cp.Timeline, cp.OtherTimeline = s.collectTimelinePartitions(ctx, cp, cp.LastSeenAt)
+		if cp.Status == "recovered" || cp.Status == "intermittent" || cp.Status == "pending_verify" {
 			cp.RecoveryNarrative = BuildRecoveryNarrative(cp)
 		}
 		out = append(out, cp)
 	}
 	s.mu.RUnlock()
 
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Status == "active" && out[j].Status != "active" {
-			return true
+	statusRank := func(st string) int {
+		switch st {
+		case "active":
+			return 0
+		case "pending_verify":
+			return 1
+		case "intermittent":
+			return 2
+		default:
+			return 3
 		}
-		if out[i].Status != "active" && out[j].Status == "active" {
-			return false
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := statusRank(out[i].Status), statusRank(out[j].Status)
+		if ri != rj {
+			return ri < rj
 		}
 		return out[i].LastSeenAt.After(out[j].LastSeenAt)
 	})
@@ -353,14 +430,16 @@ func (s *Store) Retest(ctx context.Context, id string) (*model.IncidentSnapshot,
 	}
 	rec.CurrentBackends = currBackends
 
-	// Pick identical source Pod (if still Running) or fallback to node probe / host agent
+	// Pick identical source: if SrcPod was recorded, use that Pod (or same-node probe Pod if Pod restarted);
+	// if SrcPod is empty and SrcNode/SrcIP is set (hostNetwork / Node-originated flow), replay directly from that Node's hostNetns!
 	var srcPodObj *corev1.Pod
-	if s.k8sStore != nil && snap.SrcNamespace != "" && snap.SrcPod != "" {
+	useHostNetSource := snap.SrcPod == "" && (snap.SrcNode != "" || snap.SrcIP != "")
+	if !useHostNetSource && s.k8sStore != nil && snap.SrcNamespace != "" && snap.SrcPod != "" {
 		if p, _, ok := s.k8sStore.GetPod(snap.SrcNamespace, snap.SrcPod); ok && p.Status.Phase == corev1.PodRunning && p.Status.PodIP != "" {
 			srcPodObj = p
 		}
 	}
-	if srcPodObj == nil && s.k8sStore != nil {
+	if !useHostNetSource && srcPodObj == nil && s.k8sStore != nil {
 		probes := s.k8sStore.ListComponentPods(s.namespace, "app.kubernetes.io/component", "probe")
 		for _, p := range probes {
 			if p.Status.Phase == corev1.PodRunning && p.Status.PodIP != "" {
@@ -425,11 +504,25 @@ func (s *Store) Retest(ctx context.Context, id string) (*model.IncidentSnapshot,
 			}
 		}
 	} else if s.agents != nil && s.k8sStore != nil {
-		// Fallback to host TCP check
+		// Host TCP check (prefers recorded SrcNode / SrcIP when replaying a hostNetwork / Node-originated connection)
 		nodes := s.k8sStore.ListNodes()
 		if len(nodes) > 0 {
 			agentNode := nodes[0].Name
-			rec.ProbeSource = fmt.Sprintf("节点 Agent (%s)", agentNode)
+			if snap.SrcNode != "" {
+				agentNode = snap.SrcNode
+			} else if snap.SrcIP != "" {
+				for _, nd := range nodes {
+					if k8s.NodeInternalIP(nd) == snap.SrcIP {
+						agentNode = nd.Name
+						break
+					}
+				}
+			}
+			if snap.SrcIP != "" {
+				rec.ProbeSource = fmt.Sprintf("源节点主机网络 %s (%s)", agentNode, snap.SrcIP)
+			} else {
+				rec.ProbeSource = fmt.Sprintf("节点 Agent (%s)", agentNode)
+			}
 			var targets []agentclient.HostTCPTarget
 			if hasCIP {
 				targets = append(targets, agentclient.HostTCPTarget{ID: "cip", Address: fmt.Sprintf("%s:%d", clusterIP, snap.ServicePort)})
@@ -481,17 +574,35 @@ func (s *Store) Retest(ctx context.Context, id string) (*model.IncidentSnapshot,
 			inc.Retests = inc.Retests[:10]
 		}
 		if rec.Verdict == "recovered" {
-			inc.Status = "recovered"
-			if inc.RecoveredAt == nil {
-				rt := now
-				inc.RecoveredAt = &rt
+			if inc.FailureCount > 1 {
+				inc.Status = "intermittent"
+			} else {
+				inc.Status = "recovered"
 			}
+			rt := now
+			inc.RecoveredAt = &rt
+			inc.RecoverySource = rec.ProbeSource
+			targetHost := clusterIP
+			if targetHost == "" || targetHost == "None" {
+				targetHost = backendIP
+			}
+			portNum := snap.ServicePort
+			if portNum <= 0 {
+				portNum = backendPort
+			}
+			inc.RecoveryTarget = fmt.Sprintf("%s:%d/%s", targetHost, portNum, snap.Protocol)
+			inc.RecoveryLatencyMs = rec.Diff.LatencyAfter
 		} else {
 			inc.Status = "active"
+			inc.RecoveredAt = nil
+			inc.RecoverySource = ""
+			inc.RecoveryTarget = ""
+			inc.RecoveryLatencyMs = 0
+			inc.RecoveryNarrative = ""
 			inc.LastSeenAt = now
 		}
-		inc.Timeline = s.collectTimelineWithK8sEvents(ctx, inc.FirstSeenAt, now, inc.SrcNamespace, inc.TargetNamespace, inc.TargetService, inc.TargetBackendPod)
-		if inc.Status == "recovered" || inc.Status == "intermittent" {
+		inc.Timeline, inc.OtherTimeline = s.collectTimelinePartitions(ctx, *inc, now)
+		if inc.Status == "recovered" || inc.Status == "intermittent" || inc.Status == "pending_verify" {
 			inc.RecoveryNarrative = BuildRecoveryNarrative(*inc)
 		}
 		cp := *inc
@@ -581,19 +692,93 @@ func BuildIncidentDiff(snap model.IncidentSnapshot, rec model.IncidentRetestReco
 	}
 }
 
-func (s *Store) collectTimeline(first, last time.Time, srcNS, targetNS, targetSvc, targetPod string) []model.ClusterChangeEvent {
-	return s.collectTimelineWithK8sEvents(context.Background(), first, last, srcNS, targetNS, targetSvc, targetPod)
+func (s *Store) isSelfDiagnosticNoise(ev model.ClusterChangeEvent, inc model.IncidentSnapshot) bool {
+	// If the user is NOT troubleshooting calico-netdiag itself, exclude calico-netdiag-agent / server rollout noise
+	if inc.TargetNamespace == s.namespace {
+		return false
+	}
+	if ev.Namespace == s.namespace {
+		// Only keep an event in calico-netdiag if the specific probe Pod used as source itself crashed/rebuilt
+		if inc.SrcPod != "" && strings.Contains(ev.Object, inc.SrcPod) {
+			return false
+		}
+		return true
+	}
+	if strings.Contains(ev.Object, "calico-netdiag-agent") || strings.Contains(ev.Object, "calico-netdiag-server") {
+		return true
+	}
+	return false
 }
 
-func (s *Store) collectTimelineWithK8sEvents(ctx context.Context, first, last time.Time, srcNS, targetNS, targetSvc, targetPod string) []model.ClusterChangeEvent {
-	since := first.Add(-10 * time.Minute)
-	var out []model.ClusterChangeEvent
+func isEventRelevantToIncident(ev model.ClusterChangeEvent, inc model.IncidentSnapshot, diagNS string) bool {
+	objLow := strings.ToLower(ev.Object)
+	sumLow := strings.ToLower(ev.Summary)
+
+	if inc.TargetNamespace != "" && ev.Namespace == inc.TargetNamespace {
+		if inc.TargetService != "" && (strings.Contains(objLow, strings.ToLower(inc.TargetService)) || strings.Contains(sumLow, strings.ToLower(inc.TargetService))) {
+			return true
+		}
+		if inc.TargetBackendPod != "" {
+			podPrefix := podWorkloadPrefix(inc.TargetBackendPod)
+			if strings.Contains(objLow, strings.ToLower(inc.TargetBackendPod)) || (podPrefix != "" && strings.Contains(objLow, strings.ToLower(podPrefix))) {
+				return true
+			}
+		}
+		if ev.Category == "policy_change" {
+			return true
+		}
+	}
+
+	if inc.SrcPod != "" && inc.SrcNamespace != "" && inc.SrcNamespace != diagNS && ev.Namespace == inc.SrcNamespace {
+		srcPrefix := podWorkloadPrefix(inc.SrcPod)
+		if strings.Contains(objLow, strings.ToLower(inc.SrcPod)) || (srcPrefix != "" && strings.Contains(objLow, strings.ToLower(srcPrefix))) || ev.Category == "policy_change" {
+			return true
+		}
+	}
+
+	if ev.Category == "bgp_change" {
+		if (inc.SrcNode != "" && strings.Contains(ev.Object, inc.SrcNode)) ||
+			(inc.TargetBackendNode != "" && strings.Contains(ev.Object, inc.TargetBackendNode)) {
+			return true
+		}
+	}
+
+	if ev.Category == "policy_change" && ev.Namespace == "" {
+		return true
+	}
+
+	return false
+}
+
+func podWorkloadPrefix(podName string) string {
+	parts := strings.Split(podName, "-")
+	if len(parts) >= 3 {
+		return strings.Join(parts[:len(parts)-2], "-")
+	}
+	if len(parts) == 2 {
+		return parts[0]
+	}
+	return podName
+}
+
+// collectTimelinePartitions separates events directly related to the incident's source/target/nodes
+// from unrelated same-window cluster events (collapsed in UI) and strips diagnostic self-noise.
+func (s *Store) collectTimelinePartitions(ctx context.Context, inc model.IncidentSnapshot, _ time.Time) (relevant []model.ClusterChangeEvent, other []model.ClusterChangeEvent) {
+	since := inc.FirstSeenAt.Add(-10 * time.Minute)
+	var candidates []model.ClusterChangeEvent
 
 	if s.k8sStore != nil {
-		out = append(out, s.k8sStore.ListRecentChangeEvents(since, srcNS, targetNS)...)
-		if targetNS != "" {
-			hints := []string{targetSvc, targetPod}
-			out = append(out, s.k8sStore.FetchNamespaceK8sEvents(ctx, targetNS, hints, 12)...)
+		// Query target namespace + non-diagnostic source namespace
+		if inc.SrcNamespace != "" && inc.SrcNamespace != s.namespace && inc.SrcNamespace != inc.TargetNamespace {
+			candidates = append(candidates, s.k8sStore.ListRecentChangeEvents(since, inc.SrcNamespace, inc.TargetNamespace)...)
+		} else if inc.TargetNamespace != "" {
+			candidates = append(candidates, s.k8sStore.ListRecentChangeEvents(since, inc.TargetNamespace)...)
+		} else {
+			candidates = append(candidates, s.k8sStore.ListRecentChangeEvents(since)...)
+		}
+		if inc.TargetNamespace != "" {
+			hints := []string{inc.TargetService, inc.TargetBackendPod}
+			candidates = append(candidates, s.k8sStore.FetchNamespaceK8sEvents(ctx, inc.TargetNamespace, hints, 12)...)
 		}
 	}
 	if s.flows != nil {
@@ -601,7 +786,7 @@ func (s *Store) collectTimelineWithK8sEvents(ctx context.Context, first, last ti
 			if bev.Timestamp.Before(since) {
 				continue
 			}
-			out = append(out, model.ClusterChangeEvent{
+			candidates = append(candidates, model.ClusterChangeEvent{
 				Timestamp: bev.Timestamp,
 				Category:  "bgp_change",
 				Severity:  bev.Severity,
@@ -611,11 +796,32 @@ func (s *Store) collectTimelineWithK8sEvents(ctx context.Context, first, last ti
 		}
 	}
 
-	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp.After(out[j].Timestamp) })
-	if len(out) > 25 {
-		out = out[:25]
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Timestamp.After(candidates[j].Timestamp) })
+
+	seen := make(map[string]bool, len(candidates))
+	for _, ev := range candidates {
+		if s.isSelfDiagnosticNoise(ev, inc) {
+			continue
+		}
+		dedup := fmt.Sprintf("%d|%s|%s|%s", ev.Timestamp.Unix(), ev.Category, ev.Object, ev.Summary)
+		if seen[dedup] {
+			continue
+		}
+		seen[dedup] = true
+
+		if isEventRelevantToIncident(ev, inc, s.namespace) {
+			ev.Relevant = true
+			if len(relevant) < 20 {
+				relevant = append(relevant, ev)
+			}
+		} else {
+			ev.Relevant = false
+			if len(other) < 15 {
+				other = append(other, ev)
+			}
+		}
 	}
-	return out
+	return relevant, other
 }
 
 func (s *Store) pruneLocked() {
@@ -687,7 +893,8 @@ func formatInitialBackendState(pc model.ServicePortHealth) string {
 		pc.ServicePort, proto, pc.ReadyBackends, pc.TotalBackends, pc.ReachableBackends, pc.TestedBackends)
 }
 
-// BuildRecoveryNarrative summarizes what was initially observed, what cluster change occurred, and the current recovered state.
+// BuildRecoveryNarrative summarizes what initially failed, whether recovery was proven by an actual matching connection
+// (who connected to which target/port and when), or whether only Ready was observed and port re-verification is still pending.
 func BuildRecoveryNarrative(inc model.IncidentSnapshot) string {
 	initStatusWord := "探测失败"
 	if inc.InitialStatus == "degraded" || inc.InitialResult == "degraded" {
@@ -703,8 +910,50 @@ func BuildRecoveryNarrative(inc model.IncidentSnapshot) string {
 
 	firstPart := fmt.Sprintf("首次巡检记录为%s（%s）", initStatusWord, reason)
 
-	// Scan timeline for concrete recovery signals (Ready=false -> Ready=true, Endpoint change, Pod rebuild, etc.)
-	midPart := "随后巡检探测恢复连通"
+	// Pending port verification: passive patrol observed Ready backends, but the failing TCP port has NOT been actively re-verified yet!
+	if inc.Status == "pending_verify" {
+		return fmt.Sprintf("%s；当前仅观察到后端就绪，尚未完成同源端口连接成功验证（后端就绪，端口待再次检查）。", firstPart)
+	}
+
+	backendInitiallyNotReady := inc.InitialTotalBackends > 0 && inc.InitialReadyBackends < inc.InitialTotalBackends
+
+	// Concrete connection recovery proof (answers: which source, which target/port, and when did it connect?)
+	if inc.RecoverySource != "" || inc.RecoveryTarget != "" {
+		tsStr := ""
+		if inc.RecoveredAt != nil {
+			tsStr = inc.RecoveredAt.Format("15:04:05") + " "
+		}
+		src := inc.RecoverySource
+		if src == "" {
+			if inc.SrcPod != "" {
+				src = inc.SrcNamespace + "/" + inc.SrcPod
+			} else if inc.SrcNode != "" {
+				src = inc.SrcNode
+			} else {
+				src = "探测源"
+			}
+		}
+		tgt := inc.RecoveryTarget
+		if tgt == "" {
+			tgt = fmt.Sprintf("%s/%s:%d/%s", inc.TargetNamespace, inc.TargetService, inc.ServicePort, inc.Protocol)
+		}
+		latStr := ""
+		if inc.RecoveryLatencyMs > 0 {
+			latStr = fmt.Sprintf("（%.2f ms）", inc.RecoveryLatencyMs)
+		}
+		prefix := ""
+		if backendInitiallyNotReady {
+			prefix = "期间后端恢复 Ready，且 "
+		}
+		currPart := "当前已恢复"
+		if inc.Status == "intermittent" {
+			currPart = fmt.Sprintf("当前已恢复（此前累计异常 %d 次）", inc.FailureCount)
+		}
+		return fmt.Sprintf("%s；%s%s由 %s 访问 %s 实测连接成功%s；%s。", firstPart, prefix, tsStr, src, tgt, latStr, currPart)
+	}
+
+	// Scan ONLY relevant timeline events for concrete recovery signals (never claim Ready recovery if backend was already Ready initially!)
+	midPart := "随后巡检再次检查恢复连通"
 	hasReadyRecover := false
 	hasEndpointChange := false
 	hasPodRebuild := false
@@ -712,7 +961,7 @@ func BuildRecoveryNarrative(inc model.IncidentSnapshot) string {
 	hasBGPChange := false
 	for _, ev := range inc.Timeline {
 		low := strings.ToLower(ev.Summary)
-		if strings.Contains(ev.Summary, "Ready") || strings.Contains(low, "ready=true") || strings.Contains(ev.Summary, "就绪") {
+		if backendInitiallyNotReady && (strings.Contains(ev.Summary, "Ready") || strings.Contains(low, "ready=true") || strings.Contains(ev.Summary, "就绪")) {
 			hasReadyRecover = true
 		}
 		switch ev.Category {
@@ -736,7 +985,7 @@ func BuildRecoveryNarrative(inc model.IncidentSnapshot) string {
 	case hasPolicyChange:
 		midPart = "随后观察到网络策略变更"
 	case hasBGPChange:
-		midPart = "随后观察到 BGP 会话状态变化"
+		midPart = "随后观察到节点 BGP 会话变化"
 	}
 
 	currPart := "当前已恢复"

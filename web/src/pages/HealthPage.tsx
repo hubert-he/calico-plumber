@@ -19,6 +19,7 @@ import {
 import { api } from '../api/client';
 import type {
   GlobalHealthReport,
+  HealthFilterKey,
   IncidentSnapshot,
   ServiceHealthItem,
   ServicePortHealth,
@@ -27,7 +28,28 @@ import type {
 import { SectionCard, StatusPill } from '../components/common/Badges';
 import { ServiceDiagDrawer, type ServiceDiagMode } from '../components/health/ServiceDiagDrawer';
 
-type SvcFilterKey = 'all' | 'abnormal' | 'broken' | 'degraded' | 'no-endpoints' | 'healthy';
+type SvcFilterKey = HealthFilterKey;
+
+function matchesSvcFilter(s: ServiceHealthItem, filter: SvcFilterKey): boolean {
+  switch (filter) {
+    case 'all':
+      return true;
+    case 'abnormal':
+      return (
+        s.status === 'broken' ||
+        s.status === 'degraded' ||
+        (s.healthCategory === 'passive_ready' && (s.lastActiveStatus === 'broken' || s.lastActiveStatus === 'degraded'))
+      );
+    case 'verified_healthy':
+      return s.healthCategory ? s.healthCategory === 'verified_healthy' : s.status === 'healthy' && (s.untestedPorts || 0) === 0 && (s.testedPorts || 0) > 0;
+    case 'partial_untested':
+      return s.healthCategory ? s.healthCategory === 'partial_untested' : s.status === 'healthy' && (s.testedPorts || 0) > 0 && (s.untestedPorts || 0) > 0;
+    case 'passive_ready':
+      return s.healthCategory ? s.healthCategory === 'passive_ready' : s.statusLabel === '仅后端就绪';
+    default:
+      return s.status === filter;
+  }
+}
 
 interface HealthPageProps {
   onLaunchTrace: (req: Partial<TraceFlowRequest>) => void;
@@ -39,6 +61,7 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
   const [incidents, setIncidents] = useState<IncidentSnapshot[]>([]);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [svcFilter, setSvcFilter] = useState<SvcFilterKey>(initialFilterIntent?.filter || 'all');
   const [svcSearch, setSvcSearch] = useState('');
   const [expandedSvc, setExpandedSvc] = useState<string | null>(null);
@@ -53,9 +76,11 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
     mode: ServiceDiagMode;
   } | null>(null);
 
-  // Incident retest & save states
+  // Incident retest, single-service recheck & timeline states
   const [retestingId, setRetestingId] = useState<string | null>(null);
+  const [recheckingSvcKey, setRecheckingSvcKey] = useState<string | null>(null);
   const [expandedIncidentId, setExpandedIncidentId] = useState<string | null>(null);
+  const [showOtherEventsById, setShowOtherEventsById] = useState<Record<string, boolean>>({});
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   const matrixSectionRef = useRef<HTMLDivElement>(null);
@@ -83,10 +108,7 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
     setSvcFilter(filter);
     setSvcSearch('');
     const list = report?.serviceBackends.services || [];
-    const target = list.find((s) => {
-      if (filter === 'abnormal') return s.status === 'broken' || s.status === 'degraded' || s.status === 'no-endpoints';
-      return s.status === filter;
-    });
+    const target = list.find((s) => matchesSvcFilter(s, filter));
     if (target) {
       setExpandedSvc(`${target.namespace}/${target.name}`);
     }
@@ -95,22 +117,32 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
 
   const load = () => {
     setLoading(true);
+    setError(null);
     Promise.all([api.getHealth(), api.listIncidents().catch(() => [])])
       .then(([rep, incs]) => {
         setReport(rep);
         setIncidents(incs);
+        setError(null);
+      })
+      .catch((e: unknown) => {
+        setError(e instanceof Error ? e.message : String(e));
       })
       .finally(() => setLoading(false));
   };
 
-  const runNow = () => {
+  const runNow = (mode: 'full' | 'passive' = 'full') => {
     setRunning(true);
+    setError(null);
     api
-      .runHealthNow()
+      .runHealthNow(mode)
       .then(async (rep) => {
         setReport(rep);
+        setError(null);
         const incs = await api.listIncidents().catch(() => []);
         setIncidents(incs);
+      })
+      .catch((e: unknown) => {
+        setError(e instanceof Error ? e.message : String(e));
       })
       .finally(() => setRunning(false));
   };
@@ -158,6 +190,22 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
       scrollToSection('incidents');
     } catch {
       // ignore
+    }
+  };
+
+  const handleRecheckSingleService = async (namespace: string, name: string, sourceNode?: string) => {
+    const k = `${namespace}/${name}`;
+    setRecheckingSvcKey(k);
+    try {
+      const updatedRep = await api.recheckService(namespace, name, sourceNode);
+      setReport(updatedRep);
+      setExpandedSvc(k);
+      const incs = await api.listIncidents().catch(() => []);
+      setIncidents(incs);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRecheckingSvcKey(null);
     }
   };
 
@@ -213,7 +261,32 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
       </div>
     );
   }
-  if (!report) return null;
+  if (!report) {
+    return (
+      <div className="p-8 max-w-[1200px] mx-auto">
+        <div className="p-5 rounded-2xl bg-rose-50 dark:bg-rose-950/35 border border-rose-200 dark:border-rose-900 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <XCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 mt-0.5 shrink-0" />
+            <div className="space-y-1">
+              <div className="text-sm font-bold text-rose-800 dark:text-rose-200">
+                全局网络健康数据拉取失败{error ? `：${error}` : ''}
+              </div>
+              <p className="text-xs text-rose-700/90 dark:text-rose-300/80">
+                请确认本机浏览器代理已绕行集群域名（如 *.lab）且 calico-netdiag-server 服务在线。
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={load}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-sm transition"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            重新加载
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   const scoreColor =
     report.overallStatus === 'healthy'
@@ -223,11 +296,7 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
         : 'text-rose-600 dark:text-rose-400 border-rose-500';
 
   const filteredSvcs = (report.serviceBackends.services || []).filter((s) => {
-    if (svcFilter === 'abnormal') {
-      if (s.status !== 'broken' && s.status !== 'degraded' && s.status !== 'no-endpoints') return false;
-    } else if (svcFilter !== 'all' && s.status !== svcFilter) {
-      return false;
-    }
+    if (!matchesSvcFilter(s, svcFilter)) return false;
     if (svcSearch) {
       const q = svcSearch.toLowerCase();
       return (
@@ -239,10 +308,16 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
     return true;
   });
 
+  const verifiedCount = report.serviceBackends.verifiedHealthyServices ?? 0;
+  const partialUntestedCount = report.serviceBackends.partialUntestedServices ?? 0;
+  const passiveReadyCount = report.serviceBackends.passiveReadyServices ?? 0;
+  const priorFailedPassiveCount = (report.serviceBackends.services || []).filter(
+    (s) => s.healthCategory === 'passive_ready' && (s.lastActiveStatus === 'broken' || s.lastActiveStatus === 'degraded'),
+  ).length;
   const abnormalSvcCount =
     report.serviceBackends.brokenServices +
     report.serviceBackends.degradedServices +
-    report.serviceBackends.noEndpointServices;
+    priorFailedPassiveCount;
 
   const cellMap = new Map((report.podToPod.cells || []).map((c) => [`${c.srcNode}|${c.dstNode}`, c]));
   const matrixNodes = report.podToPod.nodes || [];
@@ -262,14 +337,26 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
       {/* Page Title + Actions */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-[#201B18] dark:text-[#F5F0EA]">
-            全局网络健康体检中心
-          </h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-bold tracking-tight text-[#201B18] dark:text-[#F5F0EA]">
+              全局网络健康体检中心
+            </h1>
+            <span
+              className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                report.checkMode === 'passive'
+                  ? 'bg-[#FAF6F1] text-[#6C4824] border-[#E5D8C8] dark:bg-[#25201C] dark:text-[#D5C9BC] dark:border-[#3A322A]'
+                  : 'bg-[#FFF4E4] text-[#9E4A05] border-[#FAD4A1] dark:bg-[#F08C18]/20 dark:text-[#FBB040] dark:border-[#F08C18]/40'
+              }`}
+            >
+              {report.checkMode === 'passive' ? '轻量被动巡检（零业务端口建连）' : '全量主动拨测'}
+            </span>
+          </div>
           <p className="text-xs text-[#8C7F73] dark:text-[#A39587] mt-0.5">
             最近巡检：{new Date(report.checkedAt).toLocaleString()}（耗时 {report.durationMs} ms）
+            {report.checkMode === 'passive' ? ' · 定时默认仅拨测系统组件，业务端口核对 EndpointSlice 就绪态' : ''}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={() => scrollToSection('incidents')}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white dark:bg-[#1C1815] border border-[#E9E1D6] dark:border-[#2E2721] hover:border-[#F08C18] text-xs font-semibold text-[#574D44] dark:text-[#D5C9BC] transition"
@@ -281,12 +368,22 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
             </span>
           </button>
           <button
-            onClick={runNow}
+            onClick={() => runNow('passive')}
             disabled={running}
+            title="不主动连接业务 Service 端口，仅核对控制面 EndpointSlice 与基础设施状态"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white dark:bg-[#1C1815] border border-[#E9E1D6] dark:border-[#2E2721] hover:border-[#F08C18] disabled:opacity-50 text-xs font-semibold text-[#574D44] dark:text-[#D5C9BC] transition"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#8C7F73] ${running ? 'animate-spin' : ''}`} />
+            <span>刷新被动巡检</span>
+          </button>
+          <button
+            onClick={() => runNow('full')}
+            disabled={running}
+            title="按需对全集群 TCP Service 端口执行真实连接拨测（结果保留 5 分钟不被后台覆盖）"
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#F08C18] hover:bg-[#D9720B] disabled:opacity-50 text-white text-xs font-semibold shadow-sm transition"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${running ? 'animate-spin' : ''}`} />
-            {running ? '全量体检中...' : '立即全量巡检'}
+            {running ? '拨测执行中...' : '全量主动拨测'}
           </button>
         </div>
       </div>
@@ -327,33 +424,53 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                 onClick={() => jumpToServiceIssues('all')}
                 className="underline decoration-dotted underline-offset-4 hover:text-[#D9720B]"
               >
-                {report.serviceBackends.totalServices} 个 Service
+                {report.serviceBackends.totalServices} 个服务
               </button>
-              <span>中，</span>
+              <span>：</span>
               <button
                 type="button"
-                onClick={() => jumpToServiceIssues('broken')}
-                className={`px-1.5 py-0.2 rounded font-bold transition ${
-                  report.serviceBackends.brokenServices > 0
-                    ? 'bg-rose-100 text-rose-700 hover:bg-rose-200 dark:bg-rose-950/70 dark:text-rose-300'
-                    : 'text-emerald-700 dark:text-emerald-400 hover:underline'
-                }`}
+                onClick={() => jumpToServiceIssues('verified_healthy')}
+                className="px-1.5 py-0.2 rounded font-bold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-400 transition"
               >
-                {report.serviceBackends.brokenServices} 个探测失败
+                {verifiedCount} 个端口全通
               </button>
-              <span>、</span>
+              {partialUntestedCount > 0 && (
+                <>
+                  <span>，</span>
+                  <button
+                    type="button"
+                    onClick={() => jumpToServiceIssues('partial_untested')}
+                    className="px-1.5 py-0.2 rounded font-semibold bg-[#FFF4E4] text-[#9E4A05] hover:bg-[#FDE6C4] dark:bg-[#F08C18]/20 dark:text-[#FBB040] transition"
+                  >
+                    {partialUntestedCount} 个部分未测
+                  </button>
+                </>
+              )}
+              <span>，</span>
               <button
                 type="button"
-                onClick={() => jumpToServiceIssues('degraded')}
+                onClick={() => jumpToServiceIssues(report.serviceBackends.brokenServices > 0 ? 'broken' : 'abnormal')}
                 className={`px-1.5 py-0.2 rounded font-bold transition ${
-                  report.serviceBackends.degradedServices > 0
-                    ? 'bg-[#FFF4E4] text-[#9E4A05] hover:bg-[#FDE6C4] dark:bg-[#F08C18]/20 dark:text-[#FBB040]'
+                  report.serviceBackends.brokenServices > 0 || report.serviceBackends.degradedServices > 0
+                    ? 'bg-rose-100 text-rose-700 hover:bg-rose-200 dark:bg-rose-950/70 dark:text-rose-300'
                     : 'text-[#574D44] dark:text-[#A39587] hover:underline'
                 }`}
               >
-                {report.serviceBackends.degradedServices} 个降级
+                {report.serviceBackends.brokenServices + report.serviceBackends.degradedServices} 个异常
               </button>
-              <span>、</span>
+              {passiveReadyCount > 0 && (
+                <>
+                  <span>，</span>
+                  <button
+                    type="button"
+                    onClick={() => jumpToServiceIssues('passive_ready')}
+                    className="px-1.5 py-0.2 rounded font-semibold bg-[#FAF6F1] dark:bg-[#25201C] border border-[#E5D8C8] dark:border-[#3A322A] text-[#574D44] dark:text-[#D5C9BC] hover:bg-[#EFE7DD]"
+                  >
+                    {passiveReadyCount} 个仅确认后端就绪
+                  </button>
+                </>
+              )}
+              <span>，</span>
               <button
                 type="button"
                 onClick={() => jumpToServiceIssues('no-endpoints')}
@@ -364,20 +481,31 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
               <span>。</span>
             </div>
             <div className="text-[11px] text-[#8C7F73] dark:text-[#A39587]">
+              {report.serviceBackends.sourceCoverageNote ? `${report.serviceBackends.sourceCoverageNote} · ` : ''}
               {needsAttention
-                ? '存在需要确认的 Service 端口探测异常：点击右侧按钮直接定位到具体端口、探测来源与失败表现（连接被拒绝 vs 等待超时）。'
-                : '跨节点连通性与已探测的 Service 端口均正常，当前无需立即介入处理。'}
+                ? '存在需要确认的 Service 端口探测异常：点击右侧按钮直接定位到具体端口、探测来源与失败表现。'
+                : priorFailedPassiveCount > 0
+                  ? `本轮轻量巡检有 ${priorFailedPassiveCount} 个服务在上一轮主动拨测中曾失败，可在下方点击「再次检查此服务」单独验证。`
+                  : '跨节点连通性与本轮已实测的 Service 端口均正常。'}
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
-          {(report.serviceBackends.brokenServices > 0 || report.serviceBackends.degradedServices > 0) && (
+          {(report.serviceBackends.brokenServices > 0 || report.serviceBackends.degradedServices > 0 || priorFailedPassiveCount > 0) && (
             <button
-              onClick={() => jumpToServiceIssues(report.serviceBackends.brokenServices > 0 ? 'broken' : 'degraded')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm transition"
+              onClick={() =>
+                jumpToServiceIssues(
+                  report.serviceBackends.brokenServices > 0
+                    ? 'broken'
+                    : report.serviceBackends.degradedServices > 0
+                      ? 'degraded'
+                      : 'abnormal',
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#F08C18] hover:bg-[#D9720B] text-white text-xs font-bold shadow-sm transition"
             >
-              <span>查看失败服务</span>
+              <span>{priorFailedPassiveCount > 0 && report.serviceBackends.brokenServices === 0 ? '查看待再次检查服务' : '查看失败服务'}</span>
               <ArrowDownRight className="w-3.5 h-3.5" />
             </button>
           )}
@@ -416,14 +544,42 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
           onClick={() => scrollToSection('infra')}
         />
         <HealthMiniCard
-          title="Service 逐端口探测"
-          value={`${report.serviceBackends.healthyServices}/${report.serviceBackends.totalServices}`}
-          sub={`失败 ${report.serviceBackends.brokenServices} · 降级 ${report.serviceBackends.degradedServices} · 无后端 ${report.serviceBackends.noEndpointServices}`}
+          title="Service 实测与就绪"
+          value={`${verifiedCount} 全通 / ${report.serviceBackends.totalServices}`}
+          sub={`仅就绪 ${passiveReadyCount} · 部分未测 ${partialUntestedCount} · 异常 ${report.serviceBackends.brokenServices + report.serviceBackends.degradedServices}`}
           ok={report.serviceBackends.brokenServices === 0 && report.serviceBackends.degradedServices === 0}
           onClick={() => jumpToServiceIssues(abnormalSvcCount > 0 ? 'abnormal' : 'all')}
-          hint={report.serviceBackends.brokenServices > 0 ? `点击展开 ${report.serviceBackends.brokenServices} 个失败服务` : undefined}
+          hint={
+            report.serviceBackends.brokenServices > 0
+              ? `点击展开 ${report.serviceBackends.brokenServices} 个失败服务`
+              : priorFailedPassiveCount > 0
+                ? `${priorFailedPassiveCount} 个服务待再次检查`
+                : undefined
+          }
           subNode={
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  jumpToServiceIssues('verified_healthy');
+                }}
+                className="text-emerald-700 dark:text-emerald-400 font-semibold hover:underline"
+              >
+                全通 {verifiedCount}
+              </button>
+              <span className="text-[#D5C9BC] dark:text-[#3E352D]">·</span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  jumpToServiceIssues('passive_ready');
+                }}
+                className="text-[#574D44] dark:text-[#D5C9BC] hover:underline"
+              >
+                仅就绪 {passiveReadyCount}
+              </button>
+              <span className="text-[#D5C9BC] dark:text-[#3E352D]">·</span>
               <button
                 type="button"
                 onClick={(e) => {
@@ -433,17 +589,6 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                 className={`hover:underline ${report.serviceBackends.brokenServices > 0 ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-[#8C7F73]'}`}
               >
                 失败 {report.serviceBackends.brokenServices}
-              </button>
-              <span className="text-[#D5C9BC] dark:text-[#3E352D]">·</span>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  jumpToServiceIssues('degraded');
-                }}
-                className={`hover:underline ${report.serviceBackends.degradedServices > 0 ? 'text-[#D9720B] dark:text-[#FBB040] font-semibold' : 'text-[#8C7F73]'}`}
-              >
-                降级 {report.serviceBackends.degradedServices}
               </button>
               <span className="text-[#D5C9BC] dark:text-[#3E352D]">·</span>
               <button
@@ -480,10 +625,58 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
           <SectionCard
             title="跨节点探针矩阵"
             badge={`${crossHealthy}/${crossTotal}`}
-            subtitle="非对角格为跨节点实测；对角格为探针自身检查（同节点两 Pod 互通请在 TraceFlow 中实测）"
+            subtitle={
+              report.podToPod.samplingMode === 'ring_hub' || matrixNodes.length > 12
+                ? `大规模集群（${matrixNodes.length} 节点）已自动启用 O(N) 双向环 + 控制面中枢抽样（共 ${crossTotal} 条跨节点路径），避免 N² 探测风暴`
+                : '非对角格为跨节点实测；对角格为探针自身检查（同节点两 Pod 互通请在 TraceFlow 中实测）'
+            }
           >
             <div className="p-4 overflow-x-auto">
-              {matrixNodes.length > 0 ? (
+              {matrixNodes.length > 12 || report.podToPod.samplingMode === 'ring_hub' ? (
+                <div className="space-y-2.5 max-h-[360px] overflow-y-auto pr-1">
+                  {(report.podToPod.cells || [])
+                    .filter((c) => !c.selfCheck && !(c.sameNode && c.srcIP === c.dstIP))
+                    .sort((a, b) => Number(a.reachable) - Number(b.reachable) || b.latencyMs - a.latencyMs)
+                    .map((cell, idx) => (
+                      <div
+                        key={`${cell.srcNode}-${cell.dstNode}-${idx}`}
+                        className={`flex items-center justify-between gap-3 px-3 py-2 rounded-lg border text-xs font-mono ${
+                          !cell.reachable
+                            ? 'bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-950/50 dark:text-rose-200 dark:border-rose-900'
+                            : cell.latencyMs > 15
+                              ? 'bg-[#FFF4E4] text-[#9E4A05] border-[#FAD4A1] dark:bg-[#F08C18]/15 dark:text-[#FBB040] dark:border-[#F08C18]/40'
+                              : 'bg-[#FAF6F1] text-[#201B18] border-[#E9E1D6] dark:bg-[#14110F] dark:text-[#F5F0EA] dark:border-[#2E2721]'
+                        }`}
+                      >
+                        <span className="truncate">
+                          {cell.srcNode} → {cell.dstNode}
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-bold">
+                            {cell.reachable ? `${cell.latencyMs} ms` : `FAIL (${cell.error || '不可达'})`}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onLaunchTrace({
+                                srcNamespace: 'calico-netdiag',
+                                srcPod: cell.srcPod,
+                                targetType: 'pod',
+                                dstNamespace: 'calico-netdiag',
+                                dstName: cell.dstPod,
+                                protocol: 'TCP',
+                                dstPort: 8099,
+                              })
+                            }
+                            className="px-2 py-0.5 rounded bg-white dark:bg-[#25201C] border border-[#E9E1D6] dark:border-[#3A322A] text-[10px] font-sans font-semibold text-[#9E4A05] dark:text-[#FBB040] hover:border-[#F08C18]"
+                          >
+                            TraceFlow
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              ) : matrixNodes.length > 0 ? (
                 <table className="w-full text-xs font-mono border-collapse">
                   <thead>
                     <tr>
@@ -625,12 +818,16 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
       {/* 2. Per-Port Service Health Audit Table with Evidence-Driven Next-Step Action */}
       <div
         ref={svcSectionRef}
-        className={`scroll-mt-20 rounded-xl transition ${highlightSection === 'services' ? 'ring-2 ring-rose-500/70' : ''}`}
+        className={`scroll-mt-20 rounded-xl transition ${highlightSection === 'services' ? 'ring-2 ring-[#F08C18]/70' : ''}`}
       >
         <SectionCard
           title="集群 Service 检测"
           badge={report.serviceBackends.totalServices}
-          subtitle="点击任意 Service 查看逐端口明细与对应核验入口"
+          subtitle={
+            report.serviceBackends.sourceCoverageNote
+              ? `${report.serviceBackends.sourceCoverageNote} · 点击任意 Service 查看逐端口明细或再次检查`
+              : '点击任意 Service 查看逐端口明细与对应核验入口'
+          }
           action={
             <div className="flex flex-wrap items-center gap-2">
               <input
@@ -639,8 +836,17 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                 placeholder="搜索 Service / IP..."
                 className="px-2.5 py-1 text-xs rounded-lg bg-[#F7F3EE] dark:bg-[#25201C] border border-[#E9E1D6] dark:border-[#2E2721] outline-none"
               />
-              <div className="inline-flex rounded-lg bg-[#F7F3EE] dark:bg-[#25201C] p-0.5 text-[11px] border border-[#E9E1D6] dark:border-[#2E2721]">
-                {(['all', 'abnormal', 'broken', 'degraded', 'no-endpoints', 'healthy'] as const).map((f) => (
+              <div className="inline-flex flex-wrap rounded-lg bg-[#F7F3EE] dark:bg-[#25201C] p-0.5 text-[11px] border border-[#E9E1D6] dark:border-[#2E2721]">
+                {(
+                  [
+                    'all',
+                    'abnormal',
+                    'verified_healthy',
+                    'partial_untested',
+                    'passive_ready',
+                    'no-endpoints',
+                  ] as const
+                ).map((f) => (
                   <button
                     key={f}
                     onClick={() => setSvcFilter(f)}
@@ -653,14 +859,14 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                     {f === 'all'
                       ? '全部'
                       : f === 'abnormal'
-                        ? `仅异常 (${abnormalSvcCount})`
-                        : f === 'broken'
-                          ? `失败 (${report.serviceBackends.brokenServices})`
-                          : f === 'degraded'
-                            ? `降级 (${report.serviceBackends.degradedServices})`
-                            : f === 'no-endpoints'
-                              ? `无后端 (${report.serviceBackends.noEndpointServices})`
-                              : '健康'}
+                        ? `异常/待再次检查 (${abnormalSvcCount})`
+                        : f === 'verified_healthy'
+                          ? `端口全通 (${verifiedCount})`
+                          : f === 'partial_untested'
+                            ? `部分未测 (${partialUntestedCount})`
+                            : f === 'passive_ready'
+                              ? `仅后端就绪 (${passiveReadyCount})`
+                              : `无后端 (${report.serviceBackends.noEndpointServices})`}
                   </button>
                 ))}
               </div>
@@ -722,20 +928,40 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                         <td className="px-4 py-3 align-top">
                           <div className="space-y-1.5">
                             <div className="flex flex-wrap items-center gap-2">
-                              <StatusPill
-                                status={
-                                  svc.statusLabel === '部分未测' || svc.statusLabel === '未测'
-                                    ? 'warn'
-                                    : svc.statusLabel === '部分端口异常'
-                                      ? 'broken'
-                                      : svc.status
-                                }
-                                label={svc.statusLabel || svc.status}
-                                compact
-                              />
+                              {svc.statusLabel === '仅后端就绪' ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#FAF6F1] text-[#6C4824] border border-[#E5D8C8] dark:bg-[#25201C] dark:text-[#D5C9BC] dark:border-[#3A322A]">
+                                  仅后端就绪
+                                </span>
+                              ) : (
+                                <StatusPill
+                                  status={
+                                    svc.statusLabel === '部分未测' || svc.statusLabel === '未测'
+                                      ? 'warn'
+                                      : svc.statusLabel === '部分端口异常'
+                                        ? 'broken'
+                                        : svc.status
+                                  }
+                                  label={svc.statusLabel || svc.status}
+                                  compact
+                                />
+                              )}
                               {svc.portSummary && (
                                 <span className="text-xs font-semibold text-[#201B18] dark:text-[#F5F0EA]">
                                   {svc.portSummary}
+                                </span>
+                              )}
+                              {svc.lastActiveSummary && (
+                                <span
+                                  title={svc.lastActiveCheckedAt ? `上次实测时间：${new Date(svc.lastActiveCheckedAt).toLocaleTimeString()}` : undefined}
+                                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                                    svc.lastActiveStatus === 'broken'
+                                      ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
+                                      : svc.lastActiveStatus === 'degraded'
+                                        ? 'bg-[#FFF4E4] text-[#9E4A05] border-[#FAD4A1] dark:bg-[#F08C18]/20 dark:text-[#FBB040]'
+                                        : 'bg-emerald-50/80 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                  }`}
+                                >
+                                  {svc.lastActiveSummary}
                                 </span>
                               )}
                             </div>
@@ -745,17 +971,19 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                                   pc.shortOutcome ||
                                   (pc.status === 'healthy'
                                     ? '通'
-                                    : pc.status === 'broken'
-                                      ? pc.failureKind === 'connection_refused'
-                                        ? '拒绝'
-                                        : pc.failureKind === 'timeout'
-                                          ? '超时'
-                                          : '失败'
-                                      : pc.status === 'degraded'
-                                        ? '降级'
-                                        : pc.status === 'no-endpoints'
-                                          ? '无后端'
-                                          : '未测');
+                                    : pc.status === 'expected_closed'
+                                      ? '默认关闭'
+                                      : pc.status === 'broken'
+                                        ? pc.failureKind === 'connection_refused'
+                                          ? '拒绝'
+                                          : pc.failureKind === 'timeout'
+                                            ? '超时'
+                                            : '失败'
+                                        : pc.status === 'degraded'
+                                          ? '降级'
+                                          : pc.status === 'no-endpoints'
+                                            ? '无后端'
+                                            : '未测');
                                 return (
                                   <span
                                     key={pi}
@@ -764,7 +992,7 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                                         ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-900'
                                         : pc.status === 'degraded'
                                           ? 'bg-[#FFF4E4] text-[#9E4A05] border-[#FAD4A1] dark:bg-[#F08C18]/20 dark:text-[#FBB040]'
-                                          : pc.status === 'untested' || pc.status === 'no-endpoints'
+                                          : pc.status === 'untested' || pc.status === 'no-endpoints' || pc.status === 'expected_closed'
                                             ? 'bg-[#F7F3EE] text-[#8C7F73] border-[#E9E1D6] dark:bg-[#25201C] dark:text-[#A39587]'
                                             : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300'
                                     }`}
@@ -778,13 +1006,31 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                           </div>
                         </td>
                         <td className="px-4 py-3 text-right align-top whitespace-nowrap">
-                          <button
-                            onClick={() => triggerEvidenceAction(svc.recommendedAction, svc, focusPort)}
-                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition ${btnMeta.cls}`}
-                          >
-                            {btnMeta.icon}
-                            <span>{btnMeta.label}</span>
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            {svc.status !== 'no-endpoints' && (
+                              <button
+                                type="button"
+                                disabled={recheckingSvcKey === key}
+                                onClick={() => handleRecheckSingleService(svc.namespace, svc.name)}
+                                title="仅针对该 Service 执行一次真实端口连接拨测（不扫描其他服务）"
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition disabled:opacity-50 ${
+                                  svc.lastActiveStatus === 'broken' || svc.lastActiveStatus === 'degraded'
+                                    ? 'bg-[#FFF4E4] text-[#9E4A05] border-[#F08C18] hover:bg-[#FDE6C4] dark:bg-[#F08C18]/20 dark:text-[#FBB040]'
+                                    : 'bg-white dark:bg-[#1C1815] text-[#574D44] dark:text-[#D5C9BC] border-[#E9E1D6] dark:border-[#2E2721] hover:border-[#F08C18]'
+                                }`}
+                              >
+                                <RefreshCw className={`w-3 h-3 ${recheckingSvcKey === key ? 'animate-spin' : ''}`} />
+                                <span>{recheckingSvcKey === key ? '检查中...' : '再次检查此服务'}</span>
+                              </button>
+                            )}
+                            <button
+                              onClick={() => triggerEvidenceAction(svc.recommendedAction, svc, focusPort)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition ${btnMeta.cls}`}
+                            >
+                              {btnMeta.icon}
+                              <span>{btnMeta.label}</span>
+                            </button>
+                          </div>
                         </td>
                       </tr>
 
@@ -979,6 +1225,17 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
               {incidents.map((inc) => {
                 const isOpen = expandedIncidentId === inc.id;
                 const latestRetest = inc.retests?.[0];
+                const relCount = inc.timeline?.length || 0;
+                const otherCount = inc.otherTimeline?.length || 0;
+                const showOther = Boolean(showOtherEventsById[inc.id]);
+                const srcDisplay = inc.srcPod
+                  ? `${inc.srcNamespace}/${inc.srcPod}`
+                  : inc.srcNode
+                    ? `${inc.srcNode}${inc.srcIP ? ` (${inc.srcIP})` : ''}`
+                    : inc.srcIP || '';
+                const dstDisplay = inc.targetService
+                  ? `${inc.targetNamespace}/${inc.targetService}:${inc.servicePort}/${inc.protocol}`
+                  : `${inc.targetBackendPod || inc.targetBackendIP || '—'}:${inc.backendPort || inc.servicePort}/${inc.protocol}`;
                 return (
                   <div key={inc.id} className="p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -988,20 +1245,37 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                             className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
                               inc.status === 'active'
                                 ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300'
-                                : inc.status === 'intermittent'
+                                : inc.status === 'pending_verify' || inc.status === 'intermittent'
                                   ? 'bg-[#FFF4E4] text-[#9E4A05] border-[#FAD4A1] dark:bg-[#F08C18]/20 dark:text-[#FBB040]'
                                   : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300'
                             }`}
                           >
-                            {inc.status === 'active' ? '持续异常' : inc.status === 'intermittent' ? '偶发已恢复' : '已恢复'}
+                            {inc.status === 'active'
+                              ? '持续异常'
+                              : inc.status === 'pending_verify'
+                                ? '后端就绪 · 端口待再次检查'
+                                : inc.status === 'intermittent'
+                                  ? '偶发已恢复'
+                                  : '已恢复'}
                           </span>
                           <span className="font-mono text-xs font-bold text-[#201B18] dark:text-[#F5F0EA]">{inc.title}</span>
                           <span className="font-mono text-[10px] text-[#8C7F73]">({inc.id})</span>
+                          {inc.selectionReason && (
+                            <span className="px-2 py-0.5 rounded bg-[#FFF8EE] dark:bg-[#251E17] border border-[#FAD4A1] dark:border-[#F08C18]/40 text-[10px] font-semibold text-[#9E4A05] dark:text-[#FBB040]">
+                              {inc.selectionReason}
+                            </span>
+                          )}
                         </div>
 
                         {/* Separate Initial Observation vs Current Status Narrative */}
                         {inc.recoveryNarrative ? (
-                          <div className="px-2.5 py-1.5 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-900/60 text-xs text-emerald-900 dark:text-emerald-200">
+                          <div
+                            className={`px-2.5 py-1.5 rounded-lg border text-xs ${
+                              inc.status === 'pending_verify'
+                                ? 'bg-[#FFF8EE] dark:bg-[#251E17] border-[#FAD4A1] dark:border-[#F08C18]/40 text-[#9E4A05] dark:text-[#FBB040]'
+                                : 'bg-emerald-50/70 dark:bg-emerald-950/20 border-emerald-200/80 dark:border-emerald-900/60 text-emerald-900 dark:text-emerald-200'
+                            }`}
+                          >
                             {inc.recoveryNarrative}
                           </div>
                         ) : (
@@ -1020,7 +1294,7 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                             <Clock className="w-3 h-3" /> 首次: {new Date(inc.firstSeenAt).toLocaleTimeString()}
                           </span>
                           <span>最近: {new Date(inc.lastSeenAt).toLocaleTimeString()}</span>
-                          {inc.recoveredAt && (
+                          {inc.recoveredAt && inc.status !== 'pending_verify' && (
                             <span className="text-emerald-700 dark:text-emerald-400">
                               恢复: {new Date(inc.recoveredAt).toLocaleTimeString()}
                             </span>
@@ -1031,7 +1305,8 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                               当时现场：{inc.initialBackendState}
                             </span>
                           )}
-                          {inc.srcPod && <span>源: {inc.srcNamespace}/{inc.srcPod}</span>}
+                          {srcDisplay && <span>源: {srcDisplay}</span>}
+                          <span>目标: {dstDisplay}</span>
                           {inc.targetBackendIP && <span>后端: {inc.targetBackendPod || inc.targetBackendIP}:{inc.backendPort || inc.servicePort}</span>}
                         </div>
                       </div>
@@ -1041,7 +1316,7 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                           onClick={() => setExpandedIncidentId(isOpen ? null : inc.id)}
                           className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#F7F3EE] dark:bg-[#25201C] text-[#574D44] dark:text-[#D5C9BC] border border-[#E9E1D6] dark:border-[#2E2721] hover:border-[#F08C18]"
                         >
-                          {isOpen ? '收起时间轴' : `周边时间轴 (${inc.timeline?.length || 0})`}
+                          {isOpen ? '收起时间轴' : `关联事件 (${relCount})${otherCount > 0 ? ` · 其余 ${otherCount}` : ''}`}
                         </button>
                         <button
                           onClick={() => handleRetestIncident(inc.id)}
@@ -1102,22 +1377,22 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                       </div>
                     )}
 
-                    {/* Expanded Correlated Cluster Change Timeline */}
+                    {/* Expanded Correlated Cluster Change Timeline (Relevant Events First, Coincident Events Collapsed) */}
                     {isOpen && (
-                      <div className="p-3 rounded-xl bg-[#FAF6F1] dark:bg-[#14110F] border border-[#E9E1D6] dark:border-[#2E2721] space-y-2">
+                      <div className="p-3 rounded-xl bg-[#FAF6F1] dark:bg-[#14110F] border border-[#E9E1D6] dark:border-[#2E2721] space-y-2.5">
                         <div className="text-[11px] font-bold text-[#574D44] dark:text-[#D5C9BC]">
-                          相邻时间窗口集群变更时间轴（后端更替 / Pod 重建 / 策略变更 / BGP 会话变化）
+                          与源 / 目标 / 所在节点直接相关的变更事件（{relCount}）
                         </div>
-                        {!inc.timeline || inc.timeline.length === 0 ? (
+                        {relCount === 0 ? (
                           <div className="text-[11px] text-[#8C7F73]">
-                            该故障前后 10 分钟内未观测到关联的 Pod 重建、EndpointSlice 变更、策略变更或 BGP 会话抖动。
+                            该故障前后 10 分钟内未观测到与源端、目标服务或所在节点直接相关的 Pod 重建、EndpointSlice 变更、策略变更或 BGP 抖动。
                           </div>
                         ) : (
                           <div className="space-y-1.5 max-h-[220px] overflow-y-auto">
-                            {inc.timeline.map((ev, ei) => (
+                            {(inc.timeline || []).map((ev, ei) => (
                               <div
                                 key={ei}
-                                className="flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1C1815] border border-[#E9E1D6] dark:border-[#2E2721] text-[11px]"
+                                className="flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1C1815] border border-[#FAD4A1] dark:border-[#F08C18]/40 text-[11px]"
                               >
                                 <span className="font-mono text-[10px] text-[#8C7F73]">
                                   {new Date(ev.timestamp).toLocaleTimeString()}
@@ -1137,6 +1412,34 @@ export function HealthPage({ onLaunchTrace, initialFilterIntent }: HealthPagePro
                                 <span className="text-[#574D44] dark:text-[#D5C9BC]">{ev.summary}</span>
                               </div>
                             ))}
+                          </div>
+                        )}
+
+                        {otherCount > 0 && (
+                          <div className="pt-2 border-t border-[#EAE0D5] dark:border-[#2E2721] space-y-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setShowOtherEventsById((prev) => ({ ...prev, [inc.id]: !showOther }))}
+                              className="text-[11px] font-medium text-[#8C7F73] hover:text-[#9E4A05] dark:hover:text-[#FBB040] transition"
+                            >
+                              {showOther ? `收起其余 ${otherCount} 条同期其他命名空间/节点事件 ▲` : `展开其余 ${otherCount} 条同期其他命名空间/节点事件 ▼`}
+                            </button>
+                            {showOther && (
+                              <div className="space-y-1 max-h-[180px] overflow-y-auto opacity-85">
+                                {(inc.otherTimeline || []).map((ev, oi) => (
+                                  <div
+                                    key={oi}
+                                    className="flex flex-wrap items-center gap-2 px-2.5 py-1 rounded-lg bg-white/70 dark:bg-[#1C1815]/70 border border-[#E9E1D6] dark:border-[#2E2721] text-[10px]"
+                                  >
+                                    <span className="font-mono text-[#8C7F73]">
+                                      {new Date(ev.timestamp).toLocaleTimeString()}
+                                    </span>
+                                    <span className="font-mono font-semibold text-[#574D44] dark:text-[#D5C9BC]">{ev.object}</span>
+                                    <span className="text-[#8C7F73]">{ev.summary}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1240,7 +1543,11 @@ function HealthMiniCard({
         </div>
       )}
       {hint && (
-        <div className="mt-1.5 inline-flex items-center gap-0.5 text-[10px] font-semibold text-rose-600 dark:text-rose-400">
+        <div
+          className={`mt-1.5 inline-flex items-center gap-0.5 text-[10px] font-semibold ${
+            ok ? 'text-[#D97706] dark:text-[#FBB040]' : 'text-rose-600 dark:text-rose-400'
+          }`}
+        >
           <span>{hint}</span>
           <ArrowDownRight className="w-3 h-3" />
         </div>

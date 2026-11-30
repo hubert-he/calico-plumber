@@ -167,3 +167,131 @@ func TestDegradedIncidentNeverSaysNormalAndBuildsRecoveryNarrative(t *testing.T)
 		t.Fatalf("expected 原因待确认 fallback, got %q", noEvNarr)
 	}
 }
+
+func TestLbAdapter80_PassiveReadyStaysPendingVerifyUntilActivePortConnects(t *testing.T) {
+	st := NewStore("calico-netdiag", nil, nil, nil)
+	t1 := time.Now().Add(-2 * time.Minute)
+
+	// 1. Initial failure: backend Ready 1/1, TCP 80 connection refused
+	st.IngestHealthReport(&model.GlobalHealthReport{
+		CheckedAt: t1,
+		CheckMode: "full",
+		ServiceBackends: model.ServiceBackendSummary{
+			Services: []model.ServiceHealthDetail{
+				{
+					Namespace: "everoute-lb-adapter",
+					Name:      "lb-adapter-service",
+					ClusterIP: "10.250.255.248",
+					Status:    "broken",
+					PortChecks: []model.ServicePortHealth{
+						{
+							ServicePort:        80,
+							Protocol:           "TCP",
+							ResolvedTargetPort: 80,
+							ProbeState:         "tested",
+							ProbeSource:        "探针 Pod calico-netdiag-probe-zs7qc (mw-worker)",
+							ProbeSourcePod:     "calico-netdiag/calico-netdiag-probe-zs7qc",
+							ProbeSourceNode:    "mw-worker",
+							Status:             "broken",
+							FailureKind:        "connection_refused",
+							FailureSummary:     "连接被拒绝 (Connection Refused)",
+							TotalBackends:      1,
+							ReadyBackends:      1,
+							TestedBackends:     1,
+							ReachableBackends:  0,
+							Backends: []model.BackendEndpointHealth{
+								{PodNamespace: "everoute-lb-adapter", PodName: "er-lb-adapter-0", PodIP: "172.31.226.111", K8sReady: true, ProbeOK: false},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	// 2. Less than 1s later, passive patrol runs and sees Ready 1/1, ProbeState="untested" -> MUST NOT mark recovered!
+	st.IngestHealthReport(&model.GlobalHealthReport{
+		CheckedAt: t1.Add(800 * time.Millisecond),
+		CheckMode: "passive",
+		ServiceBackends: model.ServiceBackendSummary{
+			Services: []model.ServiceHealthDetail{
+				{
+					Namespace:      "everoute-lb-adapter",
+					Name:           "lb-adapter-service",
+					ClusterIP:      "10.250.255.248",
+					Status:         "healthy",
+					HealthCategory: "passive_ready",
+					PortChecks: []model.ServicePortHealth{
+						{
+							ServicePort:   80,
+							Protocol:      "TCP",
+							ProbeState:    "untested",
+							Status:        "untested",
+							FailureKind:   "passive_skipped",
+							TotalBackends: 1,
+							ReadyBackends: 1,
+						},
+					},
+				},
+			},
+		},
+	})
+
+	list := st.List(context.Background())
+	if len(list) != 1 {
+		t.Fatalf("expected 1 incident, got %d", len(list))
+	}
+	if list[0].Status != "pending_verify" {
+		t.Fatalf("expected status=pending_verify on passive-only Ready, got %q (narrative=%q)", list[0].Status, list[0].RecoveryNarrative)
+	}
+	if strings.Contains(list[0].RecoveryNarrative, "当前已恢复") || !strings.Contains(list[0].RecoveryNarrative, "端口待再次检查") {
+		t.Fatalf("passive Ready must never claim 当前已恢复; got %q", list[0].RecoveryNarrative)
+	}
+
+	// 3. Single-Service active recheck succeeds on port 80 -> now recovered with exact source + port + latency proof, and NO fake "后端恢复 Ready"
+	tRec := time.Now()
+	st.IngestHealthReport(&model.GlobalHealthReport{
+		CheckedAt: tRec,
+		CheckMode: "single_recheck",
+		ServiceBackends: model.ServiceBackendSummary{
+			Services: []model.ServiceHealthDetail{
+				{
+					Namespace:      "everoute-lb-adapter",
+					Name:           "lb-adapter-service",
+					ClusterIP:      "10.250.255.248",
+					Status:         "healthy",
+					HealthCategory: "verified_healthy",
+					PortChecks: []model.ServicePortHealth{
+						{
+							ServicePort:        80,
+							Protocol:           "TCP",
+							ProbeState:         "tested",
+							ProbeSource:        "探针 Pod calico-netdiag-probe-zs7qc (mw-worker)",
+							ProbeSourcePod:     "calico-netdiag/calico-netdiag-probe-zs7qc",
+							ProbeSourceNode:    "mw-worker",
+							ClusterIPState:     "ok",
+							ClusterIPLatencyMs: 0.64,
+							Status:             "healthy",
+							TotalBackends:      1,
+							ReadyBackends:      1,
+							TestedBackends:     1,
+							ReachableBackends:  1,
+						},
+					},
+				},
+			},
+		},
+	})
+
+	list = st.List(context.Background())
+	if list[0].Status != "recovered" {
+		t.Fatalf("expected recovered after active TCP 80 success, got %q", list[0].Status)
+	}
+	narr := list[0].RecoveryNarrative
+	if strings.Contains(narr, "恢复 Ready") {
+		t.Fatalf("backend was already Ready 1/1 initially; narrative must NOT claim 恢复 Ready: %q", narr)
+	}
+	if !strings.Contains(narr, "calico-netdiag-probe-zs7qc") || !strings.Contains(narr, "10.250.255.248:80/TCP") || !strings.Contains(narr, "连接成功") {
+		t.Fatalf("expected recovery narrative to state exact source, target:port, and connection success: %q", narr)
+	}
+}

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   Share2,
@@ -13,9 +13,11 @@ import {
   Moon,
   BookOpen,
   ExternalLink,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
-import { api } from './api/client';
-import type { ClusterNetworkOverview, SearchResultItem, TraceFlowRequest } from './api/types';
+import { api, subscribeApiStatus } from './api/client';
+import type { ClusterNetworkOverview, HealthFilterKey, SearchResultItem, TraceFlowRequest } from './api/types';
 import { OverviewPage } from './pages/OverviewPage';
 import { TopologyPage } from './pages/TopologyPage';
 import { IpamSearchPage } from './pages/IpamSearchPage';
@@ -27,6 +29,29 @@ import { OmniSearchModal } from './components/layout/OmniSearchModal';
 import { PodInspectorDrawer } from './components/ipam/PodInspectorDrawer';
 
 type NavTab = 'overview' | 'topology' | 'ipam' | 'traceflow' | 'troubleshoot' | 'audit' | 'health';
+const VALID_TABS: NavTab[] = ['overview', 'topology', 'ipam', 'traceflow', 'troubleshoot', 'audit', 'health'];
+
+function parseHashRoute(): { tab: NavTab; params: URLSearchParams } {
+  const raw = window.location.hash.replace(/^#\/?/, '');
+  const [tabPart, queryPart] = raw.split('?', 2);
+  const candidate = (tabPart || 'overview').toLowerCase() as NavTab;
+  const tab = VALID_TABS.includes(candidate) ? candidate : 'overview';
+  return { tab, params: new URLSearchParams(queryPart || '') };
+}
+
+function writeHashRoute(tab: NavTab, extra?: Record<string, string | undefined>) {
+  const p = new URLSearchParams();
+  if (extra) {
+    Object.entries(extra).forEach(([k, v]) => {
+      if (v) p.set(k, v);
+    });
+  }
+  const qs = p.toString();
+  const nextHash = `#${tab}${qs ? `?${qs}` : ''}`;
+  if (window.location.hash !== nextHash) {
+    window.history.replaceState(null, '', nextHash);
+  }
+}
 
 export interface TopologyContextSnapshot {
   windowSec: number;
@@ -37,13 +62,24 @@ export interface TopologyContextSnapshot {
 }
 
 export default function App() {
-  const [tab, setTab] = useState<NavTab>('overview');
+  const [tab, setTabState] = useState<NavTab>(() => parseHashRoute().tab);
   const [dark, setDark] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [overview, setOverview] = useState<ClusterNetworkOverview | null>(null);
+  const [connError, setConnError] = useState<string | null>(null);
+  const [lastSyncedMs, setLastSyncedMs] = useState<number | null>(null);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   // Cross-page navigation context
-  const [inspectPod, setInspectPod] = useState<{ ns: string; name: string } | null>(null);
+  const [inspectPod, setInspectPod] = useState<{ ns: string; name: string } | null>(() => {
+    const { params } = parseHashRoute();
+    const podParam = params.get('pod');
+    if (podParam && podParam.includes('/')) {
+      const [ns, name] = podParam.split('/', 2);
+      if (ns && name) return { ns, name };
+    }
+    return null;
+  });
   const [tracePrefill, setTracePrefill] = useState<Partial<TraceFlowRequest> | null>(null);
   const [topologyReturnCtx, setTopologyReturnCtx] = useState<TopologyContextSnapshot | null>(null);
   const [troubleshootPrefill, setTroubleshootPrefill] = useState<{
@@ -52,20 +88,106 @@ export default function App() {
     tool: 'tcpdump' | 'tcp' | 'http';
   } | null>(null);
   const [healthJumpIntent, setHealthJumpIntent] = useState<{
-    filter: 'all' | 'abnormal' | 'broken' | 'degraded' | 'no-endpoints' | 'healthy';
+    filter: HealthFilterKey;
     ts: number;
-  } | null>(null);
+  } | null>(() => {
+    const { tab: initTab, params } = parseHashRoute();
+    const f = params.get('filter') as HealthFilterKey | null;
+    if (initTab === 'health' && f) {
+      return { filter: f, ts: Date.now() };
+    }
+    return null;
+  });
+
+  const setTab = useCallback((next: NavTab, extraParams?: Record<string, string | undefined>) => {
+    setTabState(next);
+    writeHashRoute(next, extraParams);
+  }, []);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const { tab: nextTab } = parseHashRoute();
+      setTabState(nextTab);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
+    return subscribeApiStatus((ok, errMsg) => {
+      if (ok) {
+        setConnError(null);
+        setLastSyncedMs(Date.now());
+      } else if (errMsg) {
+        setConnError(errMsg);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!connError) return;
+    const t = window.setInterval(() => setNowTick(Date.now()), 5000);
+    return () => window.clearInterval(t);
+  }, [connError]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
   }, [dark]);
 
-  useEffect(() => {
-    const loadSummary = () => api.getOverview().then(setOverview).catch(() => {});
-    loadSummary();
-    const timer = setInterval(loadSummary, 15000);
-    return () => clearInterval(timer);
+  const refreshOverview = useCallback(async () => {
+    try {
+      const ov = await api.getOverview();
+      setOverview(ov);
+      setConnError(null);
+      setLastSyncedMs(Date.now());
+      return ov;
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setConnError(msg);
+      throw e;
+    }
   }, []);
+
+  // Sequential visibility-aware polling (never piles up concurrent pending requests!)
+  useEffect(() => {
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      window.clearTimeout(timerId);
+      timerId = window.setTimeout(runLoop, delayMs);
+    };
+
+    const runLoop = async () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        scheduleNext(15000);
+        return;
+      }
+      try {
+        await refreshOverview();
+        scheduleNext(tab === 'overview' ? 8000 : 15000);
+      } catch {
+        scheduleNext(10000);
+      }
+    };
+
+    const onVisibility = () => {
+      if (!document.hidden && !cancelled) {
+        window.clearTimeout(timerId);
+        runLoop();
+      }
+    };
+
+    runLoop();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [refreshOverview, tab]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -83,12 +205,14 @@ export default function App() {
   const launchTrace = (req: Partial<TraceFlowRequest>, fromTopo?: TopologyContextSnapshot) => {
     setTracePrefill({ ...req });
     setTopologyReturnCtx(fromTopo || null);
-    setTab('traceflow');
+    setTab('traceflow', {
+      src: req.srcNamespace && req.srcPod ? `${req.srcNamespace}/${req.srcPod}` : undefined,
+    });
   };
 
   const launchTroubleshoot = (ns: string, pod: string, tool: 'tcpdump' | 'tcp' | 'http') => {
     setTroubleshootPrefill({ ns, pod, tool });
-    setTab('troubleshoot');
+    setTab('troubleshoot', { pod: `${ns}/${pod}`, tool });
   };
 
   const launchTraceFromSearch = (item: SearchResultItem) => {
@@ -191,10 +315,24 @@ export default function App() {
           </button>
 
           <div className="flex items-center gap-2.5">
-            <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-900">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              {overview ? `${overview.nodes.length} Nodes · ${overview.podCount} Pods` : 'Connected'}
-            </span>
+            {connError ? (
+              <button
+                type="button"
+                onClick={() => {
+                  refreshOverview().catch(() => {});
+                }}
+                title={`API 通信异常 (${connError})，点击立即重试连接`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800 hover:bg-rose-100 transition"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
+                <span>API 断连 ({connError})</span>
+              </button>
+            ) : (
+              <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-900">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                {overview ? `${overview.nodes.length} Nodes · ${overview.podCount} Pods` : 'Connecting...'}
+              </span>
+            )}
             <a
               href={api.getBundleExportUrl()}
               download
@@ -225,14 +363,41 @@ export default function App() {
           </div>
         </header>
 
+        {/* Global Connection Loss / Stale Snapshot Warning Banner */}
+        {connError && (
+          <div className="px-5 py-2 bg-rose-600 text-white text-xs flex flex-wrap items-center justify-between gap-2 shadow-sm">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                <b>控制面 API 连接中断（{connError}）</b>
+                {lastSyncedMs
+                  ? ` —— 页面当前停留在 ${Math.max(1, Math.floor((nowTick - lastSyncedMs) / 1000))} 秒前的历史快照，非实时在线状态！请检查本机代理绕行规则或 calico-netdiag-server 状态。`
+                  : ' —— 无法连接后端 API，请检查本机代理绕行规则（如 *.lab）或集群服务状态。'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                refreshOverview().catch(() => {});
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white/15 hover:bg-white/25 text-white font-semibold transition shrink-0"
+            >
+              <RefreshCw className="w-3 h-3" />
+              立即重连
+            </button>
+          </div>
+        )}
+
         {/* Active Page View */}
         <main className="flex-1 min-w-0">
           {tab === 'overview' && (
             <OverviewPage
+              overviewData={overview}
+              onRefreshOverview={refreshOverview}
               onNavigate={(t) => setTab(t as NavTab)}
               onOpenHealth={(filter) => {
                 setHealthJumpIntent(filter ? { filter, ts: Date.now() } : null);
-                setTab('health');
+                setTab('health', filter ? { filter } : undefined);
               }}
             />
           )}

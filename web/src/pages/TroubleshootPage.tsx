@@ -165,7 +165,7 @@ export function TroubleshootPage({ initialTarget, onLaunchTrace, onNavigate }: T
           bpfFilter,
           maxPackets,
           durationSec,
-          snapLen: 256,
+          snapLen: 128,
         }),
       );
     };
@@ -907,7 +907,7 @@ export function TroubleshootPage({ initialTarget, onLaunchTrace, onNavigate }: T
                       </span>
                     </td>
                     <td className="px-3 py-1 text-right text-slate-400">{fr.length}</td>
-                    <td className="px-3 py-1 text-slate-300 truncate max-w-[460px]">{fr.info}</td>
+                    <td className="px-3 py-1 text-slate-300 whitespace-nowrap">{fr.info}</td>
                   </tr>
                 ))}
               </tbody>

@@ -3,6 +3,7 @@ package flowstore
 import (
 	"fmt"
 	"math"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -45,11 +46,12 @@ type rawBucketEntry struct {
 	rxBytes     uint64
 	txPackets   uint64
 	rxPackets   uint64
-	rttAvgUs    uint32
-	rttMaxUs    uint32
-	retransmits uint32
-	resets      uint32
-	state       string
+	rttAvgUs       uint32
+	rttMaxUs       uint32
+	retransmits    uint32
+	synRetransmits uint32
+	resets         uint32
+	state          string
 }
 
 // Store aggregates real-time flow samples across all nodes in a bounded in-memory ring.
@@ -161,11 +163,12 @@ func (s *Store) Ingest(batch model.AgentFlowBatch) {
 			rxBytes:     rxB,
 			txPackets:   txP,
 			rxPackets:   rxP,
-			rttAvgUs:    f.RTTAvgUs,
-			rttMaxUs:    f.RTTMaxUs,
-			retransmits: f.Retransmits,
-			resets:      f.Resets,
-			state:       f.State,
+			rttAvgUs:       f.RTTAvgUs,
+			rttMaxUs:       f.RTTMaxUs,
+			retransmits:    f.Retransmits,
+			synRetransmits: f.SynRetransmits,
+			resets:         f.Resets,
+			state:          f.State,
 		})
 	}
 
@@ -266,16 +269,25 @@ func bgpStateLabel(bp model.BIRDProtocol) string {
 }
 
 func (s *Store) pruneLocked(cutoff time.Time) {
-	const maxEntries = 200000
+	const (
+		maxEntries       = 200000
+		compactBatchMin  = 4096
+		overflowHeadroom = 20000
+	)
 	idx := 0
 	for idx < len(s.entries) && s.entries[idx].timestamp.Before(cutoff) {
 		idx++
 	}
-	if idx > 0 {
+	// Avoid O(N) memmove on every 50-node heartbeat: only compact once enough expired entries accumulate
+	// (readers already filter by timestamp cutoff).
+	if idx >= compactBatchMin || (idx > 0 && len(s.entries) > maxEntries) {
 		s.entries = append(s.entries[:0], s.entries[idx:]...)
 	}
 	if len(s.entries) > maxEntries {
-		drop := len(s.entries) - maxEntries
+		drop := len(s.entries) - (maxEntries - overflowHeadroom)
+		if drop > len(s.entries) {
+			drop = len(s.entries)
+		}
 		s.entries = append(s.entries[:0], s.entries[drop:]...)
 	}
 }
@@ -305,10 +317,12 @@ func (s *Store) ListNodeSnapshots() map[string]*NodeAgentSnapshot {
 }
 
 // GlobalTrafficSummary returns high-level real-time traffic metrics over the last 60s.
+// Unlike table queries, summary aggregation is un-truncated and reports live concurrent flows across ready Agents
+// alongside unique 60s 5-tuples, splitting SYN connection-timeout retransmits from established packet-loss retransmits.
 func (s *Store) GlobalTrafficSummary() model.TrafficSummaryStats {
-	flows := s.QueryFlows(60, "", "", "", 2000)
+	flows := s.queryFlowsInternal(60, "", "", "", 0)
 	var stats model.TrafficSummaryStats
-	stats.ActiveFlows = len(flows)
+	stats.WindowFlows = len(flows)
 
 	var latSum float64
 	var latCnt int
@@ -316,6 +330,8 @@ func (s *Store) GlobalTrafficSummary() model.TrafficSummaryStats {
 		stats.TotalBytesPerSec += f.BytesPerSec
 		stats.TotalPktsPerSec += f.PacketsPerSec
 		stats.RetransmitsPerMin += f.Retransmits
+		stats.SynRetransmitsPerMin += f.SynRetransmits
+		stats.DataRetransmitsPerMin += f.DataRetransmits
 		if f.LatencyAvgMs > 0 {
 			latSum += f.LatencyAvgMs
 			latCnt++
@@ -328,49 +344,61 @@ func (s *Store) GlobalTrafficSummary() model.TrafficSummaryStats {
 	}
 
 	snaps := s.ListNodeSnapshots()
+	liveNodeFlows := 0
 	for _, sn := range snaps {
 		if time.Since(sn.LastHeartbeat) > 30*time.Second {
 			continue
 		}
+		liveNodeFlows += sn.ActiveFlows
 		if sn.Engine == model.TelemetryEBPF {
 			stats.EBPFNodes++
 		} else {
 			stats.ConntrackNodes++
 		}
 	}
+	if liveNodeFlows > 0 {
+		stats.ActiveFlows = liveNodeFlows
+	} else {
+		stats.ActiveFlows = len(flows)
+	}
 	return stats
 }
 
 type aggFlow struct {
-	srcIP       string
-	dstIP       string
-	srcPort     uint16
-	dstPort     uint16
-	protocol    string
-	serviceIP   string
-	servicePort uint16
-	txBytes     uint64
-	rxBytes     uint64
-	txPkts      uint64
-	rxPkts      uint64
-	rttsMs      []float64
-	maxRttMs    float64
-	retransmits uint64
-	resets      uint64
-	state       string
-	engine      model.TelemetryEngineMode
-	lastSeen    time.Time
-	nodesSeen   map[string]bool
-	firstNode   string
+	srcIP          string
+	dstIP          string
+	srcPort        uint16
+	dstPort        uint16
+	protocol       string
+	serviceIP      string
+	servicePort    uint16
+	txBytes        uint64
+	rxBytes        uint64
+	txPkts         uint64
+	rxPkts         uint64
+	rttsMs         []float64
+	maxRttMs       float64
+	retransmits    uint64
+	synRetransmits uint64
+	resets         uint64
+	state          string
+	engine         model.TelemetryEngineMode
+	lastSeen       time.Time
+	nodesSeen      map[string]bool
+	firstNode      string
 }
 
 // QueryFlows aggregates and enriches 5-tuple flows within the specified lookback window.
 func (s *Store) QueryFlows(windowSec int, namespaceFilter, search, protocolFilter string, limit int) []model.EnrichedFlow {
-	if windowSec <= 0 {
-		windowSec = 60
-	}
 	if limit <= 0 || limit > 2000 {
 		limit = 300
+	}
+	return s.queryFlowsInternal(windowSec, namespaceFilter, search, protocolFilter, limit)
+}
+
+func (s *Store) queryFlowsInternal(windowSec int, namespaceFilter, search, protocolFilter string, limit int) []model.EnrichedFlow {
+	if windowSec <= 0 {
+		windowSec = 60
 	}
 	cutoff := time.Now().Add(-time.Duration(windowSec) * time.Second)
 	prevStart := cutoff.Add(-time.Duration(windowSec) * time.Second)
@@ -455,6 +483,7 @@ func (s *Store) QueryFlows(windowSec int, namespaceFilter, search, protocolFilte
 			af.txPkts += e.txPackets
 			af.rxPkts += e.rxPackets
 			af.retransmits += uint64(e.retransmits)
+			af.synRetransmits += uint64(e.synRetransmits)
 			af.resets += uint64(e.resets)
 		}
 		if e.rttAvgUs > 0 {
@@ -520,6 +549,12 @@ func (s *Store) QueryFlows(windowSec int, namespaceFilter, search, protocolFilte
 			af.retransmits, af.resets, af.txBytes, af.rxBytes, af.txPkts, af.rxPkts, avgMs, af.engine, windowSec, prevRet, hasOlderBaseline,
 		)
 
+		synRet := af.synRetransmits
+		if synRet > af.retransmits {
+			synRet = af.retransmits
+		}
+		dataRet := af.retransmits - synRet
+
 		out = append(out, model.EnrichedFlow{
 			ID:                   key,
 			Src:                  srcID,
@@ -538,6 +573,8 @@ func (s *Store) QueryFlows(windowSec int, namespaceFilter, search, protocolFilte
 			LatencyP95Ms:         p95Ms,
 			LatencyMaxMs:         maxMs,
 			Retransmits:          af.retransmits,
+			SynRetransmits:       synRet,
+			DataRetransmits:      dataRet,
 			Resets:               af.resets,
 			Connections:          1,
 			State:                af.state,
@@ -563,7 +600,7 @@ func (s *Store) QueryFlows(windowSec int, namespaceFilter, search, protocolFilte
 		}
 		return out[i].LastSeen.After(out[j].LastSeen)
 	})
-	if len(out) > limit {
+	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
 	return out
@@ -688,6 +725,8 @@ func (s *Store) BuildTopology(granularity string, windowSec int, namespaces []st
 		ea.edge.BytesPerSec += f.BytesPerSec
 		ea.edge.PacketsPerSec += f.PacketsPerSec
 		ea.edge.Retransmits += f.Retransmits
+		ea.edge.SynRetransmits += f.SynRetransmits
+		ea.edge.DataRetransmits += f.DataRetransmits
 		ea.edge.Resets += f.Resets
 		ea.edge.FlowCount++
 		ea.txBytes += f.TxBytes
@@ -823,6 +862,15 @@ func (s *Store) BuildTopology(granularity string, windowSec int, namespaces []st
 	}
 }
 
+func externalTopoIdentity(ipStr, granularity string) (id, label, kind, ns, nodeName, ip string) {
+	if granularity != "pod" {
+		if parsed := net.ParseIP(ipStr); parsed != nil && !parsed.IsPrivate() && !parsed.IsLoopback() && !parsed.IsLinkLocalUnicast() {
+			return "ext:public-internet", "Public Internet", "External", "", "", "0.0.0.0/0"
+		}
+	}
+	return "ext:" + ipStr, ipStr, "External", "", "", ipStr
+}
+
 func topoIdentity(ep model.EndpointIdentity, granularity string) (id, label, kind, ns, nodeName, ip string) {
 	switch granularity {
 	case "namespace":
@@ -832,13 +880,13 @@ func topoIdentity(ep model.EndpointIdentity, granularity string) (id, label, kin
 		if ep.Kind == "Node" {
 			return "node:" + ep.NodeName, ep.NodeName, "Node", "", ep.NodeName, ep.IP
 		}
-		return "ext:" + ep.IP, ep.IP, "External", "", "", ep.IP
+		return externalTopoIdentity(ep.IP, granularity)
 
 	case "node":
 		if ep.NodeName != "" {
 			return "node:" + ep.NodeName, ep.NodeName, "Node", "", ep.NodeName, ep.IP
 		}
-		return "ext:" + ep.IP, ep.IP, "External", "", "", ep.IP
+		return externalTopoIdentity(ep.IP, granularity)
 
 	case "pod":
 		if ep.Kind == "Pod" {
@@ -850,7 +898,7 @@ func topoIdentity(ep model.EndpointIdentity, granularity string) (id, label, kin
 		if ep.Kind == "Node" {
 			return "node:" + ep.NodeName, ep.NodeName, "Node", "", ep.NodeName, ep.IP
 		}
-		return "ext:" + ep.IP, ep.IP, "External", "", "", ep.IP
+		return externalTopoIdentity(ep.IP, granularity)
 
 	default: // workload
 		if ep.Kind == "Pod" {
@@ -868,7 +916,7 @@ func topoIdentity(ep model.EndpointIdentity, granularity string) (id, label, kin
 		if ep.Kind == "Node" {
 			return "node:" + ep.NodeName, ep.NodeName, "Node", "", ep.NodeName, ep.IP
 		}
-		return "ext:" + ep.IP, ep.IP, "External", "", "", ep.IP
+		return externalTopoIdentity(ep.IP, granularity)
 	}
 }
 

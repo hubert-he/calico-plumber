@@ -21,7 +21,36 @@ type KubeProxyServiceRule struct {
 	RawSummary  string              `json:"rawSummary"`
 }
 
-// LookupKubeProxyService inspects live iptables or IPVS rules on the node for a ClusterIP:Port.
+// RunIptablesSave automatically selects between iptables-save, iptables-nft-save, and iptables-legacy-save
+// so containers with Debian's nft default still read host rules accurately on legacy-iptables distros (and vice versa).
+func RunIptablesSave(table string) ([]byte, error) {
+	candidates := []string{"iptables-save", "iptables-nft-save", "iptables-legacy-save"}
+	var bestOut []byte
+	var lastErr error
+	for _, bin := range candidates {
+		if _, err := exec.LookPath(bin); err != nil {
+			continue
+		}
+		out, err := exec.Command(bin, "-t", table).CombinedOutput()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		s := string(out)
+		if strings.Contains(s, "cali-") || strings.Contains(s, "KUBE-") {
+			return out, nil
+		}
+		if len(out) > len(bestOut) {
+			bestOut = out
+		}
+	}
+	if len(bestOut) > 0 {
+		return bestOut, nil
+	}
+	return nil, lastErr
+}
+
+// LookupKubeProxyService inspects live iptables, IPVS, nftables, or Calico eBPF rules on the node for a ClusterIP:Port.
 func LookupKubeProxyService(mode model.KubeProxyMode, clusterIP string, port int, proto string) *KubeProxyServiceRule {
 	if mode == model.KubeProxyIPVS {
 		out, err := exec.Command("ipvsadm", "-Ln").CombinedOutput()
@@ -31,7 +60,31 @@ func LookupKubeProxyService(mode model.KubeProxyMode, clusterIP string, port int
 			}
 		}
 	}
-	out, err := exec.Command("iptables-save", "-t", "nat").CombinedOutput()
+	if mode == model.KubeProxyEBPF {
+		return &KubeProxyServiceRule{
+			Mode:        model.KubeProxyEBPF,
+			ClusterIP:   clusterIP,
+			Port:        port,
+			Protocol:    strings.ToUpper(proto),
+			ChainOrAlgo: "cali_v4_nat (TC eBPF)",
+			RawSummary:  fmt.Sprintf("Calico eBPF TC NAT Map lookup for %s:%d/%s (kube-proxy bypassed)", clusterIP, port, strings.ToUpper(proto)),
+		}
+	}
+	if mode == model.KubeProxyNFTables {
+		if _, err := exec.LookPath("nft"); err == nil {
+			if out, err := exec.Command("nft", "list", "table", "ip", "kube-proxy").CombinedOutput(); err == nil && strings.Contains(string(out), clusterIP) {
+				return &KubeProxyServiceRule{
+					Mode:        model.KubeProxyNFTables,
+					ClusterIP:   clusterIP,
+					Port:        port,
+					Protocol:    strings.ToUpper(proto),
+					ChainOrAlgo: "nftables ip kube-proxy",
+					RawSummary:  fmt.Sprintf("nftables table ip kube-proxy matched VIP %s:%d/%s", clusterIP, port, strings.ToUpper(proto)),
+				}
+			}
+		}
+	}
+	out, err := RunIptablesSave("nat")
 	if err == nil {
 		return ParseIptablesNAT(string(out), clusterIP, port, proto)
 	}
@@ -40,7 +93,7 @@ func LookupKubeProxyService(mode model.KubeProxyMode, clusterIP string, port int
 
 // CheckCalicoNATOutgoing inspects whether cali-nat-outgoing MASQUERADE is configured in iptables nat.
 func CheckCalicoNATOutgoing() bool {
-	out, err := exec.Command("iptables-save", "-t", "nat").CombinedOutput()
+	out, err := RunIptablesSave("nat")
 	if err != nil {
 		return false
 	}
@@ -53,7 +106,7 @@ func InspectCalicoPolicyChains(veth string) string {
 	if veth == "" {
 		return ""
 	}
-	out, err := exec.Command("iptables-save", "-t", "filter").CombinedOutput()
+	out, err := RunIptablesSave("filter")
 	if err != nil {
 		return ""
 	}

@@ -1,4 +1,4 @@
-//go:build linux && amd64 && ebpf
+//go:build linux && (amd64 || arm64) && ebpf
 
 package telemetry
 
@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"sort"
 	"time"
 
 	"calico-netdiag/pkg/agent/telemetry/bpf"
@@ -18,11 +19,14 @@ import (
 )
 
 type ebpfCollector struct {
-	nodeName string
-	objs     bpf.FlowObjects
-	links    []link.Link
-	prev     map[bpf.FlowFlowKey]bpf.FlowFlowMetrics
-	lastPoll time.Time
+	nodeName    string
+	objs        bpf.FlowObjects
+	links       []link.Link
+	prev        map[bpf.FlowFlowKey]bpf.FlowFlowMetrics
+	idlePolls   map[bpf.FlowFlowKey]uint8
+	cachedNAT   map[natKey]natMapping
+	lastNATSync time.Time
+	lastPoll    time.Time
 }
 
 func newEBPFCollector(nodeName string) (Collector, error) {
@@ -97,11 +101,12 @@ func newEBPFCollector(nodeName string) (Collector, error) {
 
 	log.Printf("[telemetry/ebpf] CO-RE eBPF engine initialized with %d attached kprobes", len(attached))
 	return &ebpfCollector{
-		nodeName: nodeName,
-		objs:     objs,
-		links:    attached,
-		prev:     make(map[bpf.FlowFlowKey]bpf.FlowFlowMetrics),
-		lastPoll: time.Now(),
+		nodeName:  nodeName,
+		objs:      objs,
+		links:     attached,
+		prev:      make(map[bpf.FlowFlowKey]bpf.FlowFlowMetrics),
+		idlePolls: make(map[bpf.FlowFlowKey]uint8),
+		lastPoll:  time.Now(),
 	}, nil
 }
 
@@ -117,18 +122,24 @@ func (c *ebpfCollector) Poll() ([]model.AgentFlowSample, error) {
 	}
 	c.lastPoll = now
 
-	// Snapshot conntrack NAT table so Service ClusterIPs can be correlated with post-NAT Pod IPs.
-	natMap := readConntrackNATIndex()
+	// Refresh conntrack NAT index at most every 30s (and skip non-NAT entries before heap allocs)
+	// to minimize netlink dump CPU/GC on nodes with tens of thousands of conntrack entries.
+	if c.cachedNAT == nil || now.Sub(c.lastNATSync) >= 30*time.Second {
+		c.cachedNAT = readConntrackNATIndex()
+		c.lastNATSync = now
+	}
+	natMap := c.cachedNAT
 
 	iter := c.objs.FlowStats.Iterate()
 	var key bpf.FlowFlowKey
 	var val bpf.FlowFlowMetrics
 
 	current := make(map[bpf.FlowFlowKey]bpf.FlowFlowMetrics, len(c.prev))
+	nextIdle := make(map[bpf.FlowFlowKey]uint8, len(c.idlePolls))
+	var staleKeys []bpf.FlowFlowKey
 	var samples []model.AgentFlowSample
 
 	for iter.Next(&key, &val) {
-		current[key] = val
 		prev, existed := c.prev[key]
 
 		dTxBytes := safeSubU64(val.TxBytes, prev.TxBytes, existed)
@@ -136,13 +147,23 @@ func (c *ebpfCollector) Poll() ([]model.AgentFlowSample, error) {
 		dTxPkts := safeSubU64(val.TxPackets, prev.TxPackets, existed)
 		dRxPkts := safeSubU64(val.RxPackets, prev.RxPackets, existed)
 		dRetrans := safeSubU32(val.Retransmits, prev.Retransmits, existed)
+		dSynRetrans := safeSubU32(val.SynRetransmits, prev.SynRetransmits, existed)
 		dResets := safeSubU32(val.Resets, prev.Resets, existed)
 		dRttSum := safeSubU64(val.SrttUsSum, prev.SrttUsSum, existed)
 		dRttCnt := safeSubU32(val.SrttSamples, prev.SrttSamples, existed)
 
 		if dTxBytes == 0 && dRxBytes == 0 && dTxPkts == 0 && dRxPkts == 0 && dRetrans == 0 && dResets == 0 {
+			idle := c.idlePolls[key] + 1
+			if idle >= 2 {
+				// Evict dead ephemeral 5-tuples from the BPF map so Poll() only iterates live active flows.
+				staleKeys = append(staleKeys, key)
+			} else {
+				current[key] = val
+				nextIdle[key] = idle
+			}
 			continue
 		}
+		current[key] = val
 
 		srcIP := ipv4FromLEUint32(key.SrcIp)
 		dstIP := ipv4FromLEUint32(key.DstIp)
@@ -159,25 +180,26 @@ func (c *ebpfCollector) Poll() ([]model.AgentFlowSample, error) {
 		}
 
 		sample := model.AgentFlowSample{
-			NodeName:    c.nodeName,
-			Engine:      model.TelemetryEBPF,
-			SrcIP:       srcIP,
-			DstIP:       dstIP,
-			SrcPort:     key.SrcPort,
-			DstPort:     key.DstPort,
-			Protocol:    proto,
-			TxBytes:     dTxBytes,
-			RxBytes:     dRxBytes,
-			TxPackets:   dTxPkts,
-			RxPackets:   dRxPkts,
-			RTTAvgUs:    rttAvg,
-			RTTMaxUs:    val.SrttMaxUs,
-			RTTSamples:  dRttCnt,
-			Retransmits: dRetrans,
-			Resets:      dResets,
-			State:       "ACTIVE",
-			IntervalSec: interval,
-			Timestamp:   now,
+			NodeName:       c.nodeName,
+			Engine:         model.TelemetryEBPF,
+			SrcIP:          srcIP,
+			DstIP:          dstIP,
+			SrcPort:        key.SrcPort,
+			DstPort:        key.DstPort,
+			Protocol:       proto,
+			TxBytes:        dTxBytes,
+			RxBytes:        dRxBytes,
+			TxPackets:      dTxPkts,
+			RxPackets:      dRxPkts,
+			RTTAvgUs:       rttAvg,
+			RTTMaxUs:       val.SrttMaxUs,
+			RTTSamples:     dRttCnt,
+			Retransmits:    dRetrans,
+			SynRetransmits: dSynRetrans,
+			Resets:         dResets,
+			State:          "ACTIVE",
+			IntervalSec:    interval,
+			Timestamp:      now,
 		}
 
 		if nat, ok := lookupNAT(natMap, proto, srcIP, key.SrcPort, dstIP, key.DstPort); ok {
@@ -188,7 +210,23 @@ func (c *ebpfCollector) Poll() ([]model.AgentFlowSample, error) {
 		samples = append(samples, sample)
 	}
 
+	for i := range staleKeys {
+		_ = c.objs.FlowStats.Delete(&staleKeys[i])
+	}
 	c.prev = current
+	c.idlePolls = nextIdle
+	const maxSamplesPerPoll = 2500
+	if len(samples) > maxSamplesPerPoll {
+		sort.Slice(samples, func(i, j int) bool {
+			anomI := samples[i].Retransmits + samples[i].SynRetransmits + samples[i].Resets
+			anomJ := samples[j].Retransmits + samples[j].SynRetransmits + samples[j].Resets
+			if (anomI > 0) != (anomJ > 0) {
+				return anomI > 0
+			}
+			return (samples[i].TxBytes + samples[i].RxBytes) > (samples[j].TxBytes + samples[j].RxBytes)
+		})
+		samples = samples[:maxSamplesPerPoll]
+	}
 	return samples, nil
 }
 

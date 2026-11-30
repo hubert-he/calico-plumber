@@ -22,10 +22,13 @@ export function formatLatency(ms?: number): string {
   return `${ms.toFixed(1)} ms`;
 }
 
-export function formatRelTime(iso?: string): string {
+export function formatRelTime(iso?: string, refIso?: string): string {
   if (!iso) return '—';
   const d = new Date(iso);
-  const diff = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if (Number.isNaN(d.getTime())) return '—';
+  const refMs = refIso ? new Date(refIso).getTime() : Date.now();
+  const baseMs = Number.isNaN(refMs) ? Date.now() : refMs;
+  const diff = Math.max(0, Math.floor((baseMs - d.getTime()) / 1000));
   if (diff < 5) return 'just now';
   if (diff < 60) return `${diff}s ago`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;

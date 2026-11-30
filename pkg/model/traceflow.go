@@ -91,6 +91,8 @@ type AgentTraceCaptureRequest struct {
 	TimeoutMs     int      `json:"timeoutMs"`
 	Inject        bool     `json:"inject"`
 	EncapMode     string   `json:"encapMode,omitempty"`
+	VXLANPort     int      `json:"vxlanPort,omitempty"`
+	PeerNodeIP    string   `json:"peerNodeIP,omitempty"`
 }
 
 // AgentTraceCaptureResponse returns all observed packets + host route/NAT/policy metadata.

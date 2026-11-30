@@ -32,8 +32,8 @@ func main() {
 		kubeconfig   = flag.String("kubeconfig", os.Getenv("KUBECONFIG"), "Optional kubeconfig path")
 		namespace    = flag.String("namespace", envOr("POD_NAMESPACE", "calico-netdiag"), "Deployment namespace")
 		agentPort    = flag.Int("agent-port", 9191, "Node Agent HTTP port")
-		syncInterval = flag.Duration("k8s-sync-interval", 5*time.Second, "K8s & Calico CRD sync interval")
-		healthEvery  = flag.Duration("health-interval", 60*time.Second, "Global health check interval")
+		syncInterval = flag.Duration("k8s-sync-interval", envDurationOr("K8S_CRD_SYNC_INTERVAL", 30*time.Second), "Calico CRD watch-cache sync interval (core K8s objects use real-time SharedInformer Watch)")
+		healthEvery  = flag.Duration("health-interval", envDurationOr("HEALTH_CHECK_INTERVAL", 60*time.Second), "Global health check interval")
 	)
 	flag.Parse()
 
@@ -92,6 +92,15 @@ func main() {
 func envOr(k, def string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
+	}
+	return def
+}
+
+func envDurationOr(k string, def time.Duration) time.Duration {
+	if v := os.Getenv(k); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
 	}
 	return def
 }

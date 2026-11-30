@@ -46,6 +46,7 @@ import type { EnrichedFlow, TopologyEdge, TopologyGraph, TopologyNode, TraceFlow
 import type { TopologyContextSnapshot } from '../App';
 import { EngineBadge, StatusPill } from '../components/common/Badges';
 import { formatBps, formatBytes, formatLatency } from '../utils/format';
+import { selectCanonicalEdgeTuple } from '../utils/anomalyTuple';
 
 function formatWindowLabel(sec: number): string {
   if (sec < 60) return `${sec}s`;
@@ -319,6 +320,7 @@ export function TopologyPage({ initialContext, onLaunchTrace, onLaunchTCPDump }:
   const [loading, setLoading] = useState(true);
   const [savingIncidentId, setSavingIncidentId] = useState<string | null>(null);
   const [savedIncidentEdgeIds, setSavedIncidentEdgeIds] = useState<Record<string, boolean>>({});
+  const [pinnedTupleByEdge, setPinnedTupleByEdge] = useState<Record<string, string>>({});
   const reqSeqRef = useRef(0);
 
   // Sync restored context when returning from TraceFlow
@@ -340,32 +342,47 @@ export function TopologyPage({ initialContext, onLaunchTrace, onLaunchTCPDump }:
     setSelectedEdge(null);
   }, [namespace, granularity, protocol, search]);
 
-  const load = useCallback(() => {
+  const load = useCallback(async () => {
     const seq = ++reqSeqRef.current;
     const nsArg = namespace === 'all' ? [] : [namespace];
-    Promise.all([
-      api.getTopology({ granularity, window: windowSec, namespaces: nsArg, search, protocol }),
-      api.getFlows({ window: windowSec, namespace: namespace === 'all' ? '' : namespace, search, protocol, limit: 150 }),
-    ])
-      .then(([topo, fl]) => {
-        if (seq !== reqSeqRef.current) return;
-        setGraph(topo);
-        setLiveFlows(fl.flows || []);
-        setSelectedEdge((prev) => {
-          if (!prev) return null;
-          return topo.edges.find((e) => e.id === prev.id) || null;
-        });
-      })
-      .finally(() => {
-        if (seq === reqSeqRef.current) setLoading(false);
+    try {
+      const [topo, fl] = await Promise.all([
+        api.getTopology({ granularity, window: windowSec, namespaces: nsArg, search, protocol }),
+        api.getFlows({ window: windowSec, namespace: namespace === 'all' ? '' : namespace, search, protocol, limit: 150 }),
+      ]);
+      if (seq !== reqSeqRef.current) return;
+      setGraph(topo);
+      setLiveFlows(fl.flows || []);
+      setSelectedEdge((prev) => {
+        if (!prev) return null;
+        return topo.edges.find((e) => e.id === prev.id) || null;
       });
+    } catch {
+      // Global API status bar surfaces connection issues; prevent unhandled rejection & request stampede
+    } finally {
+      if (seq === reqSeqRef.current) setLoading(false);
+    }
   }, [granularity, windowSec, namespace, search, protocol]);
 
   useEffect(() => {
-    load();
-    if (!live) return;
-    const t = setInterval(load, 4000);
-    return () => clearInterval(t);
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const tick = async () => {
+      if (cancelled) return;
+      if (!document.hidden) {
+        await load();
+      }
+      if (!cancelled && live) {
+        timerId = window.setTimeout(tick, 4500);
+      }
+    };
+
+    tick();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
   }, [load, live]);
 
   // Human-readable node label lookup
@@ -471,10 +488,23 @@ export function TopologyPage({ initialContext, onLaunchTrace, onLaunchTCPDump }:
     [windowSec, namespace, granularity, viewMode, focusedAnomalyEdge, selectedEdge]
   );
 
-  const jumpTraceFromFlow = (f: EnrichedFlow, edgeId?: string) => {
+  const pinEdgeTuple = useCallback((edge: TopologyEdge, explicitFlowId?: string) => {
+    const sel = selectCanonicalEdgeTuple(edge, explicitFlowId);
+    if (!sel) return;
+    setPinnedTupleByEdge((prev) => {
+      if (!explicitFlowId && prev[edge.id]) return prev;
+      return { ...prev, [edge.id]: sel.flow.id };
+    });
+  }, []);
+
+  const jumpTraceFromFlow = (f: EnrichedFlow, edgeId?: string, selectionReason?: string, summaryLabel?: string) => {
     const req: Partial<TraceFlowRequest> = {
       protocol: (f.protocol === 'UDP' || f.protocol === 'ICMP' ? f.protocol : 'TCP') as 'TCP' | 'UDP' | 'ICMP',
       dstPort: f.viaService?.port || f.dstPort,
+      srcNode: f.src.nodeName,
+      srcIP: f.src.ip,
+      selectionReason,
+      pinnedFlowLabel: summaryLabel || `${f.src.displayName} → ${f.viaService?.displayName || f.dst.displayName}:${f.viaService?.port || f.dstPort}/${f.protocol}`,
     };
     if (f.src.kind === 'Pod' && f.src.namespace && f.src.podName) {
       req.srcNamespace = f.src.namespace;
@@ -499,14 +529,10 @@ export function TopologyPage({ initialContext, onLaunchTrace, onLaunchTCPDump }:
   };
 
   const jumpTraceFromEdge = (edge: TopologyEdge) => {
-    // Pick the most anomalous five-tuple on this edge so TraceFlow inherits exact src/dst/proto/port
-    const sortedTuples = [...(edge.fiveTuples || [])].sort((a, b) => {
-      if (b.retransmits !== a.retransmits) return b.retransmits - a.retransmits;
-      if (b.resets !== a.resets) return b.resets - a.resets;
-      return b.latencyMaxMs - a.latencyMaxMs;
-    });
-    if (sortedTuples.length > 0) {
-      jumpTraceFromFlow(sortedTuples[0], edge.id);
+    const picked = selectCanonicalEdgeTuple(edge, pinnedTupleByEdge[edge.id]);
+    if (picked) {
+      pinEdgeTuple(edge, picked.flow.id);
+      jumpTraceFromFlow(picked.flow, edge.id, picked.reason, picked.summaryLabel);
       return;
     }
     onLaunchTrace(
@@ -518,14 +544,26 @@ export function TopologyPage({ initialContext, onLaunchTrace, onLaunchTCPDump }:
     );
   };
 
-  const saveEdgeIncident = async (edge: TopologyEdge) => {
+  const saveEdgeIncident = async (edge: TopologyEdge, explicitFlow?: EnrichedFlow) => {
     setSavingIncidentId(edge.id);
     try {
-      const topFlow = [...(edge.fiveTuples || [])].sort((a, b) => b.retransmits - a.retransmits)[0];
+      const picked = explicitFlow
+        ? selectCanonicalEdgeTuple(edge, explicitFlow.id)
+        : selectCanonicalEdgeTuple(edge, pinnedTupleByEdge[edge.id]);
+      const topFlow = picked?.flow;
+      if (topFlow) {
+        pinEdgeTuple(edge, topFlow.id);
+      }
+      const chosenPort = picked?.port || topFlow?.viaService?.port || topFlow?.dstPort || edge.dstPorts?.[0];
+      const chosenProto = picked?.protocol || topFlow?.protocol || edge.protocols?.[0] || 'TCP';
       const srcLabel = nodeLabelMap.get(edge.source)?.label || edge.source;
       const dstLabel = nodeLabelMap.get(edge.target)?.label || edge.target;
       const winLabel = formatWindowLabel(edge.windowSec || windowSec);
-      const summaryParts = [`最近 ${winLabel} 重传 ${edge.retransmits} 次 / RST ${edge.resets} 次`];
+      const summaryParts = [
+        topFlow
+          ? `五元组重传 ${topFlow.retransmits} 次 / RST ${topFlow.resets} 次（连线合计 ${edge.retransmits} / ${edge.resets}）`
+          : `最近 ${winLabel} 重传 ${edge.retransmits} 次 / RST ${edge.resets} 次`,
+      ];
       if (edge.baselineAvailable && edge.retransmitDeltaPct !== undefined) {
         summaryParts.push(
           edge.prevRetransmits === 0
@@ -536,21 +574,26 @@ export function TopologyPage({ initialContext, onLaunchTrace, onLaunchTCPDump }:
       if (edge.rateNote) summaryParts.push(edge.rateNote);
 
       await api.createIncident({
-        title: `连接异常：${srcLabel} → ${dstLabel} (${edge.primaryLabel})`,
+        title: `连接异常：${picked?.summaryLabel || `${srcLabel} → ${dstLabel}:${chosenPort}/${chosenProto}`}`,
         kind: 'flow_anomaly',
         srcNamespace: topFlow?.src.namespace,
         srcPod: topFlow?.src.podName,
+        srcNode: topFlow?.src.nodeName,
+        srcIP: topFlow?.src.ip,
+        srcPort: topFlow?.srcPort,
         targetNamespace: topFlow?.viaService?.namespace || topFlow?.dst.namespace,
         targetService: topFlow?.viaService?.serviceName,
         targetClusterIP: topFlow?.viaService?.ip,
         targetBackendPod: topFlow?.dst.podName,
         targetBackendIP: topFlow?.dst.ip,
-        servicePort: topFlow?.viaService?.port || topFlow?.dstPort || edge.dstPorts?.[0],
-        backendPort: topFlow?.dstPort || edge.dstPorts?.[0],
-        protocol: topFlow?.protocol || edge.protocols?.[0] || 'TCP',
-        failureKind: edge.resets > 0 ? 'reset' : 'retransmit',
+        targetBackendNode: topFlow?.dst.nodeName,
+        servicePort: chosenPort,
+        backendPort: topFlow?.dstPort || chosenPort,
+        protocol: chosenProto,
+        selectionReason: picked?.reason,
+        failureKind: (topFlow?.resets || edge.resets) > 0 ? 'reset' : 'retransmit',
         failureSummary: summaryParts.join(' · '),
-        initialLatencyMs: edge.latencyAvgMs,
+        initialLatencyMs: topFlow?.latencyAvgMs || edge.latencyAvgMs,
       });
       setSavedIncidentEdgeIds((prev) => ({ ...prev, [edge.id]: true }));
     } catch {
@@ -758,11 +801,15 @@ export function TopologyPage({ initialContext, onLaunchTrace, onLaunchTCPDump }:
                   const dstLabel = nodeLabelMap.get(edge.target)?.label || edge.target;
                   const edgeWinLabel = formatWindowLabel(edge.windowSec || windowSec);
                   const saved = savedIncidentEdgeIds[edge.id];
+                  const pinned = selectCanonicalEdgeTuple(edge, pinnedTupleByEdge[edge.id]);
 
                   return (
                     <div
                       key={edge.id}
-                      onClick={() => setSelectedAnomalyEdgeId(edge.id)}
+                      onClick={() => {
+                        setSelectedAnomalyEdgeId(edge.id);
+                        pinEdgeTuple(edge);
+                      }}
                       className={`p-3 rounded-xl border cursor-pointer transition space-y-2 ${
                         isSelected
                           ? 'bg-[#FFF8EE] dark:bg-[#2A2017] border-[#F08C18] ring-1 ring-[#F08C18]/60 shadow-sm'
@@ -859,6 +906,18 @@ export function TopologyPage({ initialContext, onLaunchTrace, onLaunchTCPDump }:
                         </div>
                       )}
 
+                      {/* Pinned Canonical 5-Tuple & Selection Reason (shared across TraceFlow / Save / Retest) */}
+                      {pinned && (
+                        <div className="px-2 py-1.5 rounded-lg bg-[#FFF8EE] dark:bg-[#251E17] border border-[#FAD4A1] dark:border-[#F08C18]/40 text-[10px] space-y-0.5">
+                          <div className="flex items-center justify-between gap-1 font-mono text-[#201B18] dark:text-[#F5F0EA] truncate">
+                            <span className="truncate" title={pinned.summaryLabel}>
+                              锁定连接：{pinned.flow.src.ip}:{pinned.flow.srcPort} → {pinned.flow.dst.ip}:{pinned.port}/{pinned.protocol}
+                            </span>
+                          </div>
+                          <div className="text-[#9E4A05] dark:text-[#FBB040] font-medium">{pinned.reason}</div>
+                        </div>
+                      )}
+
                       {/* Quick action row */}
                       <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-[#EFE7DD] dark:border-[#2E2721]">
                         <button
@@ -935,7 +994,11 @@ export function TopologyPage({ initialContext, onLaunchTrace, onLaunchTCPDump }:
               edges={edges}
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
-              onEdgeClick={(_, edge) => setSelectedEdge((edge.data?.raw as TopologyEdge) || null)}
+              onEdgeClick={(_, edge) => {
+                const raw = (edge.data?.raw as TopologyEdge) || null;
+                if (raw) pinEdgeTuple(raw);
+                setSelectedEdge(raw);
+              }}
               onPaneClick={() => setSelectedEdge(null)}
               fitView
               fitViewOptions={{ padding: 0.2, maxZoom: 1.08 }}
@@ -994,61 +1057,102 @@ export function TopologyPage({ initialContext, onLaunchTrace, onLaunchTCPDump }:
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8C7F73] px-1">
                 五元组连接明细 ({selectedEdge.fiveTuples.length})
               </div>
-              {selectedEdge.fiveTuples.map((f) => (
-                <div
-                  key={f.id}
-                  className="p-2.5 rounded-lg border border-[#E9E1D6] dark:border-[#2E2721] bg-[#FAF6F1] dark:bg-[#14110F] space-y-1.5 text-[11px]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono font-semibold text-[#9E4A05] dark:text-[#FBB040]">
-                      {f.protocol} :{f.dstPort}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <EngineBadge engine={f.engine} />
-                      <StatusPill status={f.health} />
-                    </div>
-                  </div>
-                  <div className="font-mono text-[#201B18] dark:text-[#F5F0EA] break-all">
-                    {f.src.ip}:{f.srcPort} → {f.dst.ip}:{f.dstPort}
-                  </div>
-                  <div
-                    className="text-[#8C7F73] truncate"
-                    title={`${f.src.displayName} → ${f.viaService ? `[${f.viaService.displayName}] → ` : ''}${f.dst.displayName}`}
-                  >
-                    {f.src.displayName} → {f.viaService ? `[${f.viaService.displayName}] → ` : ''}
-                    {f.dst.displayName}
-                  </div>
-                  {(f.retransmits > 0 || f.rateNote) && (
-                    <div className="text-[10px] text-[#6C5D4F] dark:text-[#A39587] font-mono">
-                      重传 {f.retransmits} / RST {f.resets}
-                      {f.estRetransmitRatePct ? ` · ~${f.estRetransmitRatePct.toFixed(2)}%` : ''}
-                      {f.rateNote ? ` (${f.rateNote})` : ''}
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between pt-1 border-t border-[#E9E1D6] dark:border-[#2E2721] font-mono text-[10px] text-[#8C7F73]">
-                    <span>
-                      {formatBytes(f.bytesTotal)} ({formatBps(f.bytesPerSec)})
-                    </span>
-                    <span>RTT {formatLatency(f.latencyAvgMs)}</span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        onClick={() => jumpTraceFromFlow(f, selectedEdge.id)}
-                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#F08C18] text-white hover:bg-[#D9720B]"
+              {(() => {
+                const activePinned = selectCanonicalEdgeTuple(selectedEdge, pinnedTupleByEdge[selectedEdge.id]);
+                return selectedEdge.fiveTuples.map((f) => {
+                  const isPinned = activePinned?.flow.id === f.id;
+                  return (
+                    <div
+                      key={f.id}
+                      className={`p-2.5 rounded-lg border space-y-1.5 text-[11px] ${
+                        isPinned
+                          ? 'border-[#F08C18] bg-[#FFF8EE] dark:bg-[#251E17] ring-1 ring-[#F08C18]/40'
+                          : 'border-[#E9E1D6] dark:border-[#2E2721] bg-[#FAF6F1] dark:bg-[#14110F]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono font-semibold text-[#9E4A05] dark:text-[#FBB040]">
+                            {f.protocol} :{f.viaService?.port || f.dstPort}
+                          </span>
+                          {isPinned && (
+                            <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-[#F08C18] text-white">
+                              当前固定连接
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {!isPinned && (
+                            <button
+                              type="button"
+                              onClick={() => pinEdgeTuple(selectedEdge, f.id)}
+                              className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-white dark:bg-[#25201C] border border-[#E9E1D6] dark:border-[#3A322A] text-[#574D44] dark:text-[#D5C9BC] hover:border-[#F08C18]"
+                            >
+                              固定此条
+                            </button>
+                          )}
+                          <EngineBadge engine={f.engine} />
+                          <StatusPill status={f.health} />
+                        </div>
+                      </div>
+                      <div className="font-mono text-[#201B18] dark:text-[#F5F0EA] break-all">
+                        {f.src.ip}:{f.srcPort} → {f.dst.ip}:{f.dstPort}
+                      </div>
+                      <div
+                        className="text-[#8C7F73] truncate"
+                        title={`${f.src.displayName} → ${f.viaService ? `[${f.viaService.displayName}] → ` : ''}${f.dst.displayName}`}
                       >
-                        <Route className="w-2.5 h-2.5" /> Trace
-                      </button>
-                      {f.src.kind === 'Pod' && f.src.namespace && f.src.podName && (
-                        <button
-                          onClick={() => onLaunchTCPDump(f.src.namespace!, f.src.podName!)}
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#EFE7DD] dark:bg-[#25201C] text-[#574D44] dark:text-[#D5C9BC] hover:bg-[#E5D9CA]"
-                        >
-                          <Terminal className="w-2.5 h-2.5" /> 抓包
-                        </button>
+                        {f.src.displayName} → {f.viaService ? `[${f.viaService.displayName}] → ` : ''}
+                        {f.dst.displayName}
+                      </div>
+                      {isPinned && activePinned?.reason && (
+                        <div className="text-[10px] font-medium text-[#9E4A05] dark:text-[#FBB040]">
+                          {activePinned.reason}
+                        </div>
                       )}
+                      {(f.retransmits > 0 || f.resets > 0 || f.rateNote) && (
+                        <div className="text-[10px] text-[#6C5D4F] dark:text-[#A39587] font-mono">
+                          重传 {f.retransmits} / RST {f.resets}
+                          {f.estRetransmitRatePct ? ` · ~${f.estRetransmitRatePct.toFixed(2)}%` : ''}
+                          {f.rateNote ? ` (${f.rateNote})` : ''}
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between pt-1 border-t border-[#E9E1D6] dark:border-[#2E2721] font-mono text-[10px] text-[#8C7F73]">
+                        <span>
+                          {formatBytes(f.bytesTotal)} ({formatBps(f.bytesPerSec)})
+                        </span>
+                        <span>RTT {formatLatency(f.latencyAvgMs)}</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            onClick={() => {
+                              const picked = selectCanonicalEdgeTuple(selectedEdge, f.id);
+                              pinEdgeTuple(selectedEdge, f.id);
+                              jumpTraceFromFlow(f, selectedEdge.id, picked?.reason, picked?.summaryLabel);
+                            }}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#F08C18] text-white hover:bg-[#D9720B]"
+                          >
+                            <Route className="w-2.5 h-2.5" /> Trace
+                          </button>
+                          <button
+                            onClick={() => saveEdgeIncident(selectedEdge, f)}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-white dark:bg-[#25201C] border border-[#E9E1D6] dark:border-[#3A322A] text-[#574D44] dark:text-[#D5C9BC] hover:border-[#F08C18]"
+                          >
+                            <BookmarkPlus className="w-2.5 h-2.5" /> 留存
+                          </button>
+                          {f.src.kind === 'Pod' && f.src.namespace && f.src.podName && (
+                            <button
+                              onClick={() => onLaunchTCPDump(f.src.namespace!, f.src.podName!)}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#EFE7DD] dark:bg-[#25201C] text-[#574D44] dark:text-[#D5C9BC] hover:bg-[#E5D9CA]"
+                            >
+                              <Terminal className="w-2.5 h-2.5" /> 抓包
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
-              ))}
+                  );
+                });
+              })()}
             </div>
           </div>
         )}

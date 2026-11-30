@@ -3,6 +3,8 @@ package dataplane
 import (
 	"bufio"
 	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,7 +13,11 @@ import (
 
 const defaultBirdSocket = "/var/run/calico/bird.ctl"
 
-// QueryBIRDProtocols queries BIRD's Unix control socket directly (no birdcl binary needed).
+var (
+	reBIRDRoutes = regexp.MustCompile(`(?i)Routes:\s+(\d+)\s+imported,\s+(\d+)\s+exported`)
+)
+
+// QueryBIRDProtocols queries BIRD's Unix control socket directly with `show protocols all` (no birdcl binary needed).
 func QueryBIRDProtocols(socketPath, nodeName string) []model.BIRDProtocol {
 	if socketPath == "" {
 		socketPath = defaultBirdSocket
@@ -28,7 +34,7 @@ func QueryBIRDProtocols(socketPath, nodeName string) []model.BIRDProtocol {
 	if _, err := reader.ReadString('\n'); err != nil {
 		return nil
 	}
-	if _, err := conn.Write([]byte("show protocols\n")); err != nil {
+	if _, err := conn.Write([]byte("show protocols all\n")); err != nil {
 		return nil
 	}
 
@@ -47,22 +53,56 @@ func QueryBIRDProtocols(socketPath, nodeName string) []model.BIRDProtocol {
 	return ParseBIRDProtocolsOutput(strings.Join(lines, "\n"), nodeName)
 }
 
-// ParseBIRDProtocolsOutput parses raw BIRD control socket or birdcl `show protocols` output.
+// ParseBIRDProtocolsOutput parses raw BIRD control socket or birdcl `show protocols [all]` output,
+// including Neighbor address, Neighbor AS, Imported/Exported route counts, and Last error.
 func ParseBIRDProtocolsOutput(raw, nodeName string) []model.BIRDProtocol {
 	var out []model.BIRDProtocol
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	for _, rawLine := range strings.Split(raw, "\n") {
+		if strings.TrimSpace(rawLine) == "" {
 			continue
 		}
-		// Strip BIRD numeric response codes like "1002-" or "2002-"
-		if len(line) >= 5 && isDigits(line[:4]) && (line[4] == '-' || line[4] == ' ') {
-			line = strings.TrimSpace(line[5:])
+		content := rawLine
+		trimmedLeft := strings.TrimLeft(rawLine, " \t")
+		wasIndented := len(trimmedLeft) < len(rawLine)
+
+		// Strip BIRD numeric response codes like "1002-" or "1006-" while preserving indentation after the code
+		if len(trimmedLeft) >= 5 && isDigits(trimmedLeft[:4]) && (trimmedLeft[4] == '-' || trimmedLeft[4] == ' ') {
+			content = trimmedLeft[5:]
+			wasIndented = strings.HasPrefix(content, " ") || strings.HasPrefix(content, "\t")
 		}
-		if strings.HasPrefix(line, "name ") || strings.HasPrefix(line, "BIRD ") {
+
+		trimmed := strings.TrimSpace(content)
+		if trimmed == "" || strings.HasPrefix(trimmed, "name ") || strings.HasPrefix(trimmed, "BIRD ") {
 			continue
 		}
-		fields := strings.Fields(line)
+
+		// Indented detail line inside `show protocols all` block
+		if wasIndented && len(out) > 0 {
+			cur := &out[len(out)-1]
+			lower := strings.ToLower(trimmed)
+			switch {
+			case strings.HasPrefix(lower, "neighbor address:"):
+				addr := strings.TrimSpace(trimmed[len("Neighbor address:"):])
+				if ip := net.ParseIP(addr); ip != nil {
+					cur.PeerIP = ip.String()
+				}
+			case strings.HasPrefix(lower, "neighbor as:"):
+				asnStr := strings.TrimSpace(trimmed[len("Neighbor AS:"):])
+				if asn, err := strconv.Atoi(asnStr); err == nil && asn > 0 {
+					cur.PeerASN = asn
+				}
+			case strings.HasPrefix(lower, "routes:"):
+				if m := reBIRDRoutes.FindStringSubmatch(trimmed); len(m) == 3 {
+					cur.ImportedRoutes, _ = strconv.Atoi(m[1])
+					cur.ExportedRoutes, _ = strconv.Atoi(m[2])
+				}
+			case strings.HasPrefix(lower, "last error:"):
+				cur.LastError = strings.TrimSpace(trimmed[len("Last error:"):])
+			}
+			continue
+		}
+
+		fields := strings.Fields(trimmed)
 		if len(fields) < 5 {
 			continue
 		}
@@ -75,15 +115,16 @@ func ParseBIRDProtocolsOutput(raw, nodeName string) []model.BIRDProtocol {
 			Node:  nodeName,
 		}
 		if len(fields) >= 6 {
-			// Sometimes Since includes a date + time (e.g. "2026-09-19 10:00:00") or just date + info ("Established")
+			// Sometimes Since includes date + time (e.g. "2026-09-19 10:00:00") + info ("Established")
 			if strings.Contains(fields[5], ":") && len(fields) >= 7 {
 				proto.Since = fields[4] + " " + fields[5]
 				proto.Info = strings.Join(fields[6:], " ")
+			} else if strings.Contains(fields[5], ":") && len(fields) == 6 {
+				proto.Since = fields[4] + " " + fields[5]
 			} else {
 				proto.Info = strings.Join(fields[5:], " ")
 			}
 		}
-		// Extract peer IP from Calico mesh / peer protocol name (e.g. Mesh_192_168_118_206 or Node_192_168_118_206)
 		if strings.EqualFold(proto.Proto, "BGP") {
 			proto.PeerIP = extractPeerIPFromName(proto.Name)
 		}

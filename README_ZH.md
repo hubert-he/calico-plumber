@@ -5,8 +5,8 @@
 <h1 align="center">calico-plumber</h1>
 
 <p align="center">
-  <strong>容器化 Kubernetes Calico 网络诊断与流量可视化平台</strong><br />
-  面向生产集群的一站式 Calico 排障工具箱：BGP / IPIP / VXLAN 全模式感知 · 自适应 eBPF / Legacy 双引擎流量拓扑 · 多跳 TraceFlow · 零侵入 Pod 抓包与握手探测 · 全局网络体检
+  <strong>零侵入 Kubernetes Calico 网络诊断与流量可视化平台</strong><br />
+  BGP / IPIP / VXLAN 全模式感知 · 自适应 eBPF / Legacy 双引擎 · 分层 TraceFlow · 免边车 Pod 抓包与握手探测 · 全局网络体检
 </p>
 
 <p align="center">
@@ -23,295 +23,184 @@
 </p>
 
 <p align="center">
-  <a href="#一项目功能简介">项目简介</a> ·
-  <a href="#二快速部署方式">部署方式</a> ·
-  <a href="#三七大核心功能与演示">七大核心功能（含 GIF）</a> ·
-  <a href="docs/chaos-network-lab.md">Chaos Mesh 故障注入排障实验</a> ·
-  <a href="#四故障注入排障实战与内置文档">文档与性能评估</a>
+  <a href="#一概述与快速部署">概述与快速部署</a> ·
+  <a href="#二核心功能与实机演示">核心功能（含 GIF）</a> ·
+  <a href="#三技术原理与架构设计">技术原理与架构</a> ·
+  <a href="#四系统资源消耗与安全性">系统资源消耗</a> ·
+  <a href="#五技术文档与故障注入实验">文档与故障注入</a>
 </p>
 
 ---
 
-## 一、项目功能简介
+## 一、概述与快速部署
 
-**calico-plumber** 是一款专为 Kubernetes **Calico** 网络打造的容器化 Web 诊断与可观测性平台，帮助运维与平台工程师把分散在 `calicoctl`、`birdcl`、`tcpdump`、`conntrack`、`iptables/ipvsadm` 中的排障工作整合到一个可视化控制台中：
+### Overview
 
-- **全模式网络感知**：自动识别 Calico **BGP 直连**、**IPIP**（`Always` / `CrossSubnet`）、**VXLAN**（`Always` / `CrossSubnet`）及 **kube-proxy**（`iptables` / `IPVS` / `nftables` / Calico eBPF）模式，直连节点 `/var/run/calico/bird.ctl` 实时采集 BIRD BGP 邻居状态。
-- **自适应双引擎流量遥测**：
-  - **模式一 — `eBPF`**：在支持 BTF 的现代内核（Linux 5.8+ 或 RHEL / Rocky 8/9 等）上自动加载 CO-RE eBPF 探针，零侵入获取五元组流量、吞吐速率、内核 `srtt_us` 连接延迟及 TCP 重传 / RST 统计。
-  - **模式二 — `Legacy`**：在不具备 BTF/eBPF 条件的老内核节点上自动平滑降级为 **Netlink Conntrack + Pod Netns `INET_DIAG` (`tcp_info`)** 混合采集，同一集群内异构内核节点无缝混部。
-- **零侵入单 Pod 深度排障与分层 TraceFlow**：Node Agent 通过宿主机进入目标 Pod 的 Network Namespace，**无需业务容器预装 `tcpdump`、`curl`、`nc` 或 `sh`**（完美兼容 `distroless` / `scratch` 镜像），支持实时抓包（`.pcap` 下载）、TCP 三次握手时序检测、HTTP/HTTPS 瀑布流探测，以及按「Node → 物理网卡 → OS 内核/用户态 → 虚拟交换/隧道 → 容器」垂直分层绘制并支持逐跳回放的多跳 TraceFlow。
-- **网络体检与一致性审计**：从 Calico 网络模式与 MTU 封装链路、Path MTU / DF 大包黑洞探测、BIRD BGP 邻居与 Expected vs Actual 三层路由一致性比对、二层 MAC/网关 ARP/Proxy ARP 邻居表，到 NAT 转发异常与底层 Conntrack / Sysctl 证据逐层排查。
-- **按症状排障与证据驱动核验**：`Pod 排障` 默认提供业务症状入口（访问服务失败 / 偶发超时或变慢 / 只有跨节点访问失败），选定源工作负载与目标 Service 自动带入端口，也可一键切换至抓包与探测工具（TCPdump / TCP / HTTP）；异常 Service 详情依据证据提供对应核验入口（查看后端为何为空、直接读取 Pod Netns `/proc/net/tcp` 核对真实监听端口、追踪 Service 转发，或对比巡检探针与业务 Pod 路径并区分展示 `实际观测到` 与 `按配置推算` 的 Calico/K8s 策略）。
-- **异常优先拓扑与无损上下文返回**：`流量拓扑` 默认以 **「看异常连接」** 呈现（支持随时切换「全景视图」），左侧按重传同比基线变化、RST 与延迟排序，右侧仅展开选中连接及其上下游一跳；点进 TraceFlow 自动沿用五元组与时间窗，支持一键返回原拓扑视图。
-- **全局健康逐端口审计与偶发故障现场复测**：首页置顶可点击的一句话巡检判定，明确区分「跨节点双向连通」与「探针自身检查」，逐端口区分 `正常 / 连接被拒绝 / 等待超时 / 未测`；自动捕获并留存故障现场及周边 Pod/Endpoint/策略/BGP 变更时间轴，修复后一键 **「用相同条件复测」** 直观对比前后差异。
-- **一键导出故障现场诊断包**：顶部导航栏、审计页与 TraceFlow 结论栏支持一键导出 `.zip` 诊断包（含零外链离线 `report.html` 与 `01..08-*.json` 全量结构化现场与故障复测证据），方便跨团队工单流转与复盘。
-- **全维度 IPAM & 资产检索**：深度解析 `IPPool`、`IPAMBlock`、`BlockAffinity` CRD，提供节点级 IP 位图热力图（活跃 Pod / 隧道 IP / 跨节点借用 / 孤儿残留 / 空闲）与 `⌘K` 全局检索。
-- **内置 Hugo 技术文档**：Web 控制台右上角一键直达内置静态文档站（`/docs/`），涵盖实现原理、网络/性能影响评估与常见实战排障教程。
+**calico-plumber** 是一款面向 Kubernetes **Calico** 集群的开源零侵入网络诊断与流量可视化平台，自动感知 BGP、IPIP、VXLAN 等网络模式以及 iptables/IPVS/nftables 数据面实现。在不修改业务容器镜像、不注入 Sidecar、不拦截业务转发路径的前提下，它将分散在 `calicoctl`、`birdcl`、`tcpdump`、`conntrack`、`iptables` 中的排障操作整合为一套开箱即用的 Web 控制台，一站式覆盖实时五元组流量拓扑、IPAM 热力图与检索、分层多跳 TraceFlow、单 Pod 实时抓包与探测、路由/ARP 一致性审计以及全局健康巡检。
 
-### 系统架构
+### 快速部署（`kubectl apply`）
 
-```mermaid
-flowchart TB
-    User["浏览器 Web 控制台 / 内置 Hugo 文档 (/docs/)"]
+前置要求：Kubernetes `v1.22+` + **Calico CNI**（`linux/amd64`，支持 BTF 现代内核自动启用 `eBPF`，无 BTF 旧内核自动降级为 `Legacy`）。
 
-    subgraph CP["控制面 Deployment (calico-netdiag-server)"]
-        API["REST / WebSocket API + 嵌入式 React SPA & Hugo Docs"]
-        Store["K8s & Calico CRD Store\n(IPPool / IPAMBlock / BGP / Pod / Service)"]
-        FlowAgg["全局流量聚合与拓扑引擎"]
-        Orch["多跳 TraceFlow 编排器 & 全局健康巡检器"]
-    end
-
-    subgraph Node["各集群节点 DaemonSet"]
-        subgraph Agent["calico-netdiag-agent (hostNetwork / hostPID)"]
-            Engine["自适应双引擎采集\neBPF (CO-RE) / Legacy (Conntrack + INET_DIAG)"]
-            Netns["零侵入 Pod Netns 诊断器\nTraceFlow / TCPdump / TCP 握手 / HTTP 探测"]
-            DP["Calico 数据面探测器\nBIRD Socket / Route / iptables / IPVS"]
-        end
-        Probe["calico-netdiag-probe\n(每节点 Pod 级连通性轻量探针)"]
-    end
-
-    User -->|HTTP / WebSocket| API
-    API --> Store
-    API --> FlowAgg
-    API --> Orch
-    Store -->|Read-Only RBAC| K8sAPI[("Kubernetes API Server")]
-    Engine -->|定时上报五元组/吞吐/RTT| FlowAgg
-    Orch <-->|HTTP / WS 协同抓包与探测| Netns
-    Orch <-->|Pod-Pod / SVC 探测| Probe
-    DP -->|节点 BGP/数据面状态| API
-```
-
----
-
-## 二、快速部署方式
-
-### 前置要求
-
-- Kubernetes `v1.22+` 集群（使用 Calico CNI，支持 Operator 或 Manifests 安装方式）
-- 镜像架构：`linux/amd64`（公开镜像已托管于 Docker Hub `docker.io/lammw12`）
-- 内核兼容性：
-  - 支持 `/sys/kernel/btf/vmlinux` 的节点将自动运行 **`eBPF`** 模式；
-  - 无 BTF 的旧内核节点将自动运行 **`Legacy`** 模式，无需额外手工配置。
-
-### 方式 1：单文件一键部署（推荐）
-
-直接使用包含命名空间、只读 RBAC、Server、Agent DaemonSet 与 Probe DaemonSet 的整合清单（拉取 Docker Hub 公开镜像）：
+一键部署（包含命名空间、只读 RBAC、Server、Agent DaemonSet 与 Probe DaemonSet）：
 
 ```bash
 kubectl apply -f https://raw.githubusercontent.com/sdnmw/calico-plumber/main/deploy/k8s-dockerhub.yaml
 ```
 
-检查 Pod 就绪状态：
+检查所有组件就绪（期望均为 `Running 1/1`）：
 
 ```bash
 kubectl -n calico-netdiag get pods -o wide
 ```
 
-期望输出所有节点上的 `calico-netdiag-agent`、`calico-netdiag-probe` 以及 `calico-netdiag-server` 均为 `Running (1/1)`。
-
-### 方式 2：克隆仓库分模块部署
+访问 Web 控制台与内置技术文档（`/docs/`）：
 
 ```bash
-git clone https://github.com/sdnmw/calico-plumber.git
-cd calico-plumber
-kubectl apply -f deploy/k8s/
+# 方式 1：NodePort（默认开启 31880）
+# 控制台: http://<任意节点IP>:31880   |   技术文档: http://<任意节点IP>:31880/docs/
+
+# 方式 2：本地 port-forward
+kubectl -n calico-netdiag port-forward svc/calico-netdiag-server 8080:8080
 ```
 
-### 访问 Web 控制台与内置文档
-
-1. **NodePort 访问（默认已开启 `31880`）**：
-   - Web 控制台：`http://<任意集群节点IP>:31880`
-   - 内置技术文档：`http://<任意集群节点IP>:31880/docs/`
-
-2. **本地 `kubectl port-forward` 访问**：
-   ```bash
-   kubectl -n calico-netdiag port-forward svc/calico-netdiag-server 8080:8080
-   # 浏览器访问 http://localhost:8080
-   ```
-
-3. **通过 Ingress 绑定自定义域名**：
-   可参考模板 [deploy/k8s/05-ingress-optional.yaml.example](deploy/k8s/05-ingress-optional.yaml.example)，修改 `ingressClassName` 与 `host` 后应用即可。
-   > **提示**：实时 TCPdump 使用 WebSocket（`/api/v1/diag/tcpdump/ws`），若使用 NGINX / Envoy 等 Ingress Controller，请确保开启 WebSocket 透传并适当调大读写超时（如 `600s`）。
-
-### 切换流量采集引擎模式
-
-在 `deploy/k8s/03-agent-daemonset.yaml`（或 `deploy/k8s-dockerhub.yaml`）中修改 Agent 容器的 `TELEMETRY_MODE` 环境变量即可按需切换：
-
-| 取值 | 行为说明 |
-| :--- | :--- |
-| `auto`（默认） | 自动探测宿主机 BTF 与 eBPF 条件：满足则启用 **`eBPF`**，否则自动降级为 **`Legacy`** |
-| `ebpf` | 优先启用 **`eBPF`** 模式，加载失败时自动回退 **`Legacy`** |
-| `conntrack` | 强制所有节点使用 **`Legacy`**（Netlink Conntrack + Pod Netns `INET_DIAG`）模式 |
-
-```bash
-# 示例：临时切换全集群 Agent 为 Legacy 模式验证
-kubectl -n calico-netdiag set env ds/calico-netdiag-agent TELEMETRY_MODE=conntrack
-# 恢复自适应模式
-kubectl -n calico-netdiag set env ds/calico-netdiag-agent TELEMETRY_MODE=auto
-```
-
-### 从源码自行构建镜像
-
-项目所有组件均采用多阶段 Dockerfile（`Dockerfile.server` 内置完成 React UI 构建、Hugo 文档生成与 Go 静态嵌入编译）：
-
-```bash
-# 运行 Go 单元测试
-make test
-
-# 构建并推送 3 个组件镜像至自定义仓库（默认 REGISTRY=docker.io/lammw12）
-make build-push REGISTRY=<your-registry>/<project> TAG=v0.1.0
-```
-
-> 若在受限网络环境构建，可通过 `--build-arg GOPROXY=https://goproxy.cn,direct` 及 `GO_IMAGE` / `NODE_IMAGE` / `ALPINE_IMAGE` 参数替换为本地镜像加速器。
-
-### 卸载清理
-
-```bash
-kubectl delete -f https://raw.githubusercontent.com/sdnmw/calico-plumber/main/deploy/k8s-dockerhub.yaml --ignore-not-found
-```
+> 如需通过 Ingress 暴露，可参考模板 [deploy/k8s/05-ingress-optional.yaml.example](deploy/k8s/05-ingress-optional.yaml.example)（需开启 WebSocket 透传以支持在线抓包 `/api/v1/diag/tcpdump/ws`）。如需卸载清理：
+> `kubectl delete -f https://raw.githubusercontent.com/sdnmw/calico-plumber/main/deploy/k8s-dockerhub.yaml --ignore-not-found`
 
 ---
 
-## 三、七大核心功能与演示
-
-下面通过 7 段在线集群实录 GIF，快速了解 **calico-plumber** 的七大核心模块。
+## 二、核心功能与实机演示
 
 ### 1. 集群总览（Cluster Overview）
 
-进入控制台即可一屏掌控整个集群的 Calico 网络画像：
-- 顶部以简洁卡片呈现 Kubernetes / Calico 版本，自动识别 **Calico 封装模式**（BGP / IPIP / VXLAN / CrossSubnet）与 **`kube-proxy` 数据面模式**（iptables / IPVS / nftables）；
-- 展示 **实时活跃五元组数**、**平均连接延迟（RTT）** 与 **各节点遥测引擎分布**（`eBPF` vs `Legacy`）；
-- 实时列出每个节点的 **BIRD BGP Peer 会话状态**（带 BGP Enabled / AS / Mesh 状态标签）、内核版本、网卡拓扑与 IPPool 使用率，支持明暗主题切换、一键导出诊断包与右上角打开内置技术文档。
+提供整个集群 Calico 网络状态的全局视图：展示 Kubernetes 与 Calico 版本、自动识别的 **Calico 封装模式**（BGP / IPIP / VXLAN / CrossSubnet）与 **`kube-proxy` 数据面模式**（iptables / IPVS / nftables）、实时活跃流总数、平均延迟（RTT）、各节点遥测引擎分布（`eBPF` vs `Legacy`）、**BIRD BGP 邻居会话**、IPPool 分配水位与顶部最新健康巡检概要，并支持明暗主题切换与全局 `⌘K` 检索。
 
 ![01-集群总览](docs/assets/01-overview.gif)
 
 ---
 
-### 2. 全局流量拓扑（Live Traffic Topology）
+### 2. 流量拓扑（Live Traffic Topology）
 
-将集群内实时活跃网络流渲染为可交互的有向拓扑图，快速发现异常流量、跨节点热点与高延迟链路：
-- 支持按 **Namespace / Workload / Pod / Node** 四个维度实时切换聚合粒度，并按关键词筛选 IP、端口或服务名；
-- 底部 **实时五元组流表** 支持鼠标悬停截断端点名即时显示完整 Pod/Service 名称与 `IP:Port`；
-- 连线实时标注吞吐速率与延迟，点击任意流量边即可展开 **五元组明细抽屉** 并一键发起 **TraceFlow** 或 **TCPdump**。
+将集群内实时活跃流量渲染为有向调用图，支持查看全集群或指定命名空间流量，并在 **Namespace / Workload / Pod / Node** 四级粒度间实时切换；提供「看异常连接」（只展开选中异常连线及上下游 1 跳）和「全景视图」两种视角，支持按时间窗口（`1m` / `5m` / `15m`）、协议及 IP/端口/名称过滤。
+
+连线与底部实时五元组流表直接展示 **源/目的端点**、**协议**、**实时带宽与总流量**、**平均/P95/最大 RTT**、**TCP 重传次数与估算重传率**、**TCP RST 次数**及前窗基线对比，一眼即可定位高延迟、重传或 RST 链路。点击任意连线可展开该边下的所有五元组明细，并锁定触发异常的唯一五元组及选取原因，一键发起 **TraceFlow** 或 **留存现场**。
 
 ![02-全局流量拓扑](docs/assets/02-topology.gif)
 
 ---
 
-### 3. IPAM 全景与全局检索（IPAM Heatmap & Omni-Search）
+### 3. IPAM 热力图与全局检索（IPAM Heatmap & Omni-Search）
 
-彻底告别手工翻查 Calico `IPAMBlock` 与 `BlockAffinity` 的繁琐过程：
-- **IPPool 与各节点 Block 占用双览**：顶部并排展示 `IPPool` 总水位与 **各节点 IPAM Block 占用卡片**（逐节点展示 Block 数、占用进度条及各 CIDR 槽位利用率）；
-- **节点级 IPAM 位图热力图**：直观区分每个 IP 槽位状态——**活跃 Pod**（绿）、**隧道 IP**（紫）、**跨节点借用**（黄）、**孤儿残留**（红）与 **空闲**（灰），点击任意已分配格即可侧滑查看 **Pod 数据面详情抽屉**（`cali*` veth、路由表、NetworkPolicy）；
-- **`⌘K` 全维度全局搜索**：在任意页面按 **Pod IP / ClusterIP / Pod / Deployment / Service / Node / 标签** 毫秒级定位排障目标。
+解析 Calico `IPPool`、`IPAMBlock` 与 `BlockAffinity` CRD，展示总 IP 容量、节点 Block 分配进度以及每个 CIDR 槽位的位图热力图——按颜色区分 **活跃 Pod**（绿）、**隧道 IP**（紫）、**跨节点借用**（黄）、**孤儿残留**（红）与 **空闲**（灰），同时提供 `⌘K` 全局搜索（按 Pod IP / ClusterIP / 工作负载 / Service / Node / 标签毫秒反查）。
+
+日常可用于排查 IP 耗尽、跨节点借用或孤儿 IP 泄漏。悬停 IP 格可查看归属对象，点击任意已分配格即可滑出 **Pod 数据面详情抽屉**，直接查看宿主机 `cali*` veth、MTU、Pod 内部路由表、关联 Service 与命中的 NetworkPolicy，并一键跳转发起 **TraceFlow、TCPdump、TCP 握手或 HTTP 探测**。
 
 ![03-IPAM 与全局搜索](docs/assets/03-ipam-search.gif)
 
 ---
 
-### 4. 多跳路径追踪（Live TraceFlow）
+### 4. 分层多跳 TraceFlow（Live TraceFlow）
 
-针对“同一集群内不通 / 偶发超时 / Service 转发异常 / 外部 SNAT”等疑难场景，提供真实报文级别的端到端多跳观测：
-- 默认提供 3 个 **一键快速场景**（跨节点 Pod → Pod、Pod → Service DNAT、Pod → 节点 ICMP），支持 TCP / UDP / ICMP 协议；
-- 按真实宿主机软件栈垂直分层绘制（**Node 底层 → 物理网卡 → OS 内核态/用户态 → 虚拟交换/隧道 → 容器 `eth0`**），并支持 **逐跳数据流动效回放**，清晰呈现源节点下行 → 物理网络 → 目标节点上行的真实转发路径；
-- 自动解包 IPIP / VXLAN 外层隧道头、识别 Calico `MASQUERADE --random-fully` SNAT 与 `hostNetwork` Service，结论栏支持一键 **导出本次诊断包**。
+提供真实报文级端到端路径追踪，支持 TCP / UDP / ICMP 协议与 **Pod / Service / Node / 外部 IP 或域名** 四类目标，内置 3 个一键快速场景（跨节点 Pod → Pod、Pod → Service DNAT、Pod → 节点 ICMP）。追踪时从源 Pod Netns 注入唯一特征报文，并在源/目节点关键接口同步抓包观测。
+
+结果展示明确结论（`REACHABLE` / `DROPPED`）、封装模式与 RTT，并按宿主机真实分层栈（**容器 `eth0` → OS 内核 / `cali*` veth / 策略 / 路由 → 隧道口 → 物理网卡**）呈现逐跳观测、耗时增量、反向回包路径，以及 IPIP/VXLAN 解包、DNAT 和 Calico `natOutgoing` SNAT 转换细节。可用于快速定界丢包发生在源端策略、内核路由、跨节点链路、目标端策略还是外部网络；点击任意跳点可看捕获报文与规则详情，并支持一键导出诊断包。
 
 ![04-多跳路径追踪](docs/assets/04-traceflow.gif)
 
 ---
 
-### 5. 单 Pod 零侵入排障工作台（Pod Troubleshoot Suite）
+### 5. 单 Pod 免边车排障工作台（Pod Troubleshoot Suite）
 
-无需向业务容器注入 debug 边车或预装任何网络工具，选定任意 Pod 即可执行三大深度诊断：
-- **TCPdump 实时抓包**：支持选择 Pod `eth0` 或宿主机 `cali*` / `tunl0` / `vxlan.calico` / 物理网卡，支持标准 BPF 过滤语法、WebSocket 实时流式输出、点击单帧查看 **Hex / ASCII 原始载荷** 以及抓包结束后一键下载 **`.pcap` 文件** 供 Wireshark 分析；
-- **TCP 三次握手检测**：在 Pod Netns 内精确观测 `SYN → SYN-ACK → ACK`（或 `RST` / 超时）完整时序与微秒级 RTT，清晰定位建连拒绝、防火墙丢弃或中间链路抖动；
-- **HTTP / HTTPS 瀑布流探测**：输出 **DNS 解析 → TCP 建连 → TLS 握手 → TTFB 首字节 → 内容传输** 逐阶段耗时瀑布图、响应状态码与自签名证书跳过选项。
+无需修改业务容器镜像或注入临时边车容器，选定任意 Pod 后即可由宿主机 Agent 直接切入其网络命名空间，提供 **「按症状排查」**（访问服务失败 / 跨节点不通）与 **「抓包与探测工具」** 两种模式：
+- **TCPdump 实时抓包**：支持切换 Pod `eth0`、宿主机 `cali*` veth、隧道口或物理主网卡，支持 BPF 过滤、点击单帧查看 **Hex / ASCII 原始载荷**及下载 **`.pcap` 文件**；
+- **TCP 三次握手检测**：输出多轮探测成功率、min/avg/max `SYN → SYN-ACK` RTT 及报文交互时序，精准区分 `RST_REFUSED` 与 `SYN_TIMEOUT`；
+- **HTTP / HTTPS 瀑布流探测**：拆分 DNS 解析、TCP 建连、TLS 握手、TTFB 首字节与内容传输耗时及响应状态码。
 
 ![05-单 Pod 零侵入排障](docs/assets/05-pod-troubleshoot.gif)
 
 ---
 
-### 6. 路由 / ARP 状态与诊断包导出（Route / ARP Audit & Bundle）
+### 6. 路由 / ARP 状态审计与诊断包导出（Route / ARP Audit & Bundle）
 
-面向 Calico 生产运维最常见的隐蔽故障，按网络平面逐层体检并支持一键留档：
-- **网络模式与 MTU 封装链路 + Path MTU DF 探测**：直观展示当前封装开销（BGP `0B` / IPIP `20B` / VXLAN `50B`）与物理 NIC → 隧道 → 容器 veth MTU 对齐状态，内置 Pod Netns **DF 大包黑洞二分探测**；
-- **网络异常体检结果（三要素呈现）**：以网络/业务语言简洁给出 **体检结果、根因预测、检测方法**，需要时可展开底层 **Conntrack / Sysctl 内核证据**；
-- **Calico BGP 邻居与 Expected vs Actual 路由一致性审计**：自动比对期望路由与各节点 Linux 主路由表，检出跨节点 Block 缺失、幽灵 Pod `/32` 残留、非对称路径与 BGP 状态翻转；
-- **二层 MAC 与 ARP 邻居表**：实时采集各节点物理网卡 MAC、默认网关 ARP、Calico `cali*` Proxy ARP 开关及 IPv4 邻居表，高亮 `FAILED` 条目；
-- **一键导出故障现场诊断包（`.zip`）**：内含零外链离线 `report.html` 与全量结构化 JSON 证据。
+面向 MTU 黑洞、路由不一致、ARP 解析失败等底层问题，划分为 **「网络模式、MTU、NAT 体检」「Calico BGP 邻居与三层路由」「二层 MAC 与 ARP 邻居表」** 三个页签。
+
+展示当前封装头开销（BGP `0B` / IPIP `20B` / VXLAN `50B`）、物理口到容器 veth 的 MTU 对齐链路、BIRD BGP 邻居状态与路由数、Calico 期望路由与各节点 Linux 主路由表的逐条对比（识别缺失路由、幽灵 `/32` 路由），以及默认网关 ARP、`cali*` Proxy ARP 开关与 `FAILED` 邻居项。支持在 Pod Netns 内运行 **DF 二分 Path MTU 探测**、展开底层 Conntrack / Sysctl 内核证据，并一键导出离线 **`.zip` 诊断包**（含零外链 `report.html` 与全量 JSON）。
 
 ![07-路由与ARP状态审计](docs/assets/07-route-arp-audit.gif)
 
 ---
 
-### 7. 全局网络健康检查（Global Health Audit）
+### 7. 全局网络健康体检（Global Health Audit）
 
-用于变更前基准验证、变更后回归巡检及日常网络 SLA 监控：
-- **全节点 Pod-Pod N×N 延迟矩阵**：基于每节点轻量 Probe Pod 实测同节点与跨节点连通性及延迟，点击矩阵中任意单元格可直接带参跳转发起 **TraceFlow**；
-- **基础设施连通性检查**：自动验证 Pod-Node、Pod-SVC（Kubernetes API / CoreDNS）以及 Calico BGP 会话、MTU 一致性与 IPAM 水位；
-- **全集群 Service 后端穿透审计（异常一键跳转）**：点击顶部 **「Service 后端健康」** 卡片（或其 `异常 / 降级 / 无后端` 计数）自动滚动定位至审计表、筛选 **仅异常** 并展开首条故障 Service 的后端 `TCP FAIL` 明细。
+用于变更前后基线验证与日常巡检，支持 **「轻量被动巡检」**（默认，不主动拨测普通业务端口）与 **「全量主动拨测」** 两种模式并给出综合健康评分。聚合展示 **跨节点探针双向延迟矩阵**、**Pod → Node 连通**、**Pod → 核心 SVC & DNS**、**全集群 Service 实测与就绪明细**（严格区分端口全通 / 部分未测 / 异常 / 仅后端就绪 / 无后端，并标注拨测来源节点覆盖）以及 **Calico / BGP 基础设施状态**。
+
+点击延迟矩阵任意格可直接带参发起 **TraceFlow**；展开任意 Service 可看逐端口明细，支持对单个 Service 点击 **「再次检查此服务」** 按需实测、直读容器 `/proc/net/tcp` 核对真实 **LISTEN Socket**，并对故障记录执行同条件复测验证恢复。
 
 ![06-全局网络健康检查](docs/assets/06-global-health.gif)
 
 ---
 
-## 四、故障注入排障实战与内置文档
+## 三、技术原理与架构设计
 
-### Chaos Mesh 容器网络故障注入实战手册
+![calico-plumber 组件结构](docs/assets/arch-calico-plumber.png)
 
-仓库在 [`docs/`](docs/chaos-network-lab.md) 目录提供了一套完整的 **Chaos Mesh + Kubernetes/Calico 故障注入与排障实验手册**（附可一键部署的靶场与故障 YAML 清单及 **Chaos Mesh Web UI + calico-plumber Web UI 双视角实机截图**）：
+### 三类 Pod 与职责分工
 
-- 📖 完整实验指南：[**docs/chaos-network-lab.md**](docs/chaos-network-lab.md)
-- 🧪 实验覆盖 6 大经典故障：**跨节点网络高延迟与抖动**（`NetworkChaos: delay`）、**35% 高丢包与 TCP 重传风暴**（`NetworkChaos: loss`）、**跨节点双向网络分区**（`NetworkChaos: partition`）、**NetworkPolicy 误配精准端口阻断**、**Service `targetPort` 错配秒回 `RST`**，以及 **外部旧内核 `tcp_tw_recycle=1` + Calico SNAT 引发的“Pod 能通、同节点 Node 不通（PAWS 丢包）”**。
+1. **`calico-netdiag-server`（Deployment · 1 副本）**：控制面与控制台。单 Go 二进制静态嵌入了前端 React SPA 与 Hugo 离线文档（`/docs/`），通过只读 RBAC `SharedInformer` 同步 K8s 与 Calico CRD 元数据，负责在内存环形缓冲区聚合五元组流量、编排跨节点 TraceFlow 与执行健康巡检。
+2. **`calico-netdiag-agent`（DaemonSet · 每节点 1 个，`hostNetwork` / `hostPID`）**：节点级数据采集与宿主机排障执行器。负责读取 `/var/run/calico/bird.ctl`、采集路由/ARP/iptables/IPVS/nftables/conntrack、上报流量遥测，并在排障时从宿主机侧直接进入 Pod Netns 执行抓包与探测。
+3. **`calico-netdiag-probe`（DaemonSet · 每节点 1 个）**：运行在标准 Pod 网络中的轻量探针，用于跨节点 Pod ↔ Pod 延迟互测、CoreDNS / APIServer 连通检查与单 Service 按需复测。
 
-### 内置技术文档与性能说明
+### 关键技术实现
 
-点击 Web 控制台右上角 **「文档」** 按钮即可访问内置的 Hugo 技术文档站（`/docs/`），包含三篇深度文档：
-
-1. **核心实现原理**（[docs-hugo/content/principles.md](docs-hugo/content/principles.md)）：详述 Calico 模式识别、BIRD Unix Socket 通信、`eBPF` CO-RE vs `Legacy` 采集管线、多节点 TraceFlow 协同与 Netns 零侵入抓包原理。
-2. **性能与网络影响评估**（[docs-hugo/content/performance.md](docs-hugo/content/performance.md)）：对 CPU、内存、带宽与业务转发延迟的量化评估。
-3. **常用使用教程与实战**（[docs-hugo/content/tutorials.md](docs-hugo/content/tutorials.md)）：常见排障场景端到端 SOP。
-
-### 性能与安全边界摘要
-
-| 维度 | `eBPF` 模式（默认现代内核） | `Legacy` 模式（旧内核自动降级） |
-| :--- | :--- | :--- |
-| **业务转发路径侵入** | **零旁路拦截**（仅只读 kprobe 统计，不修改/丢弃数据包） | **零旁路拦截**（仅定时读取内核 Conntrack 表与 `INET_DIAG`） |
-| **单节点典型 CPU 开销** | 约 `10m – 40m`（硬限制 `500m`） | 约 `20m – 80m`（硬限制 `500m`） |
-| **单节点典型内存占用** | 约 `35Mi – 80Mi`（硬限制 `256Mi`） | 约 `40Mi – 95Mi`（硬限制 `256Mi`） |
-| **K8s RBAC 权限** | Server 仅需 **只读**（`get`/`list`/`watch`）权限，不修改任何 K8s / Calico 资源 | 同左 |
+- **自适应 `eBPF CO-RE` / `Legacy` 双采集引擎**：启动时检测 `/sys/kernel/btf/vmlinux`。现代内核自动挂载只读 eBPF `kprobe` 统计五元组流量、内核 `srtt_us` 延迟、TCP 重传与 RST；无 BTF 的旧内核自动降级为 **Netlink Conntrack + Pod Netns `INET_DIAG` (`tcp_info`)**，支持异构内核集群无缝混部。
+- **针对虚拟化内核的无锁 LRU BPF Map 优化**：规避 KVM 虚机上 `possible CPUs (0–239)` 远大于 `online CPUs` 时 Per-CPU BPF Map 带来的 240 倍内存与轮询 CPU 放大效应，改用单槽位无锁 `BPF_MAP_TYPE_LRU_HASH` + 空闲流主动清理，并对 BGP/路由/`nft`/Conntrack NAT 映射做分级缓存。
+- **宿主机侧零侵入 Netns 切入（`setns`）**：直接通过宿主机 `/proc/<pid>/ns/net` 切入目标容器网络命名空间执行抓包、握手、HTTP 与 `/proc/net/tcp` 读取，完全兼容 `distroless` / `scratch` 容器，不注入任何边车。
+- **多跳 TraceFlow 协同与 NAT 关联**：在源 Pod Netns 注入带唯一标记的探测报文，多节点同步在 `eth0`、`cali*` veth、`tunl0` / `vxlan.calico` 与物理网卡抓包，自动识别 `MASQUERADE --random-fully` SNAT 与 `kube-proxy` DNAT。
 
 ---
 
-## 五、项目目录结构
+## 四、系统资源消耗与安全性
 
-```text
-calico-plumber/
-├── cmd/
-│   ├── server/          # 控制面主程序（聚合 API、TraceFlow 编排、嵌入 Web UI 与 Hugo Docs）
-│   ├── agent/           # 节点 DaemonSet Agent（eBPF/Legacy 遥测、Netns 排障、BIRD/Dataplane 探测）
-│   └── probe/           # 轻量级每节点连通性探针 DaemonSet
-├── pkg/
-│   ├── model/           # 共享数据模型（Cluster / IPAM / Flow / TraceFlow / Diag / Health）
-│   ├── k8s/             # K8s & Calico CRD Informer、IPAM 位图分类器、Omni-Search 索引
-│   ├── agent/           # Netns 切入、BIRD/Route/IPVS 探测、eBPF CO-RE & Legacy 采集引擎、排障执行器
-│   └── server/          # 流量聚合环、Agent 客户端、TraceFlow 拼接器、全局健康体检器、REST/WS API
-├── web/                 # React 19 + TypeScript + Vite + Tailwind + React Flow 前端工程
-├── docs-hugo/           # Hugo 静态技术文档源码（嵌入至 /docs/）
-├── docs/
-│   ├── assets/          # README 6 大功能演示 GIF 动图
-│   ├── chaos-network-lab.md  # Chaos Mesh + Calico 六大经典网络故障注入与排障实战手册
-│   └── lab/             # 故障注入实验 YAML 清单与 Chaos Mesh / calico-plumber 双界面截图
-├── deploy/
-│   ├── docker/          # 多阶段 Dockerfile（Server / Agent / Probe）
-│   ├── k8s/             # 分模块 Kubernetes 部署清单与 Ingress 模板
-│   └── k8s-dockerhub.yaml  # 单文件一键部署清单
-├── Makefile
-├── README.md            # 英文 README（默认）
-├── README_ZH.md         # 简体中文 README
-└── LICENSE              # Apache License 2.0
-```
+以下为开启 `eBPF` 模式在测试集群上的实测稳态资源占用：
+
+| 组件 Pod | 实测稳态 CPU | 实测稳态内存 | 默认 Limits | 优化与说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`calico-netdiag-agent`** | **`1m – 6m`** | `76Mi – 101Mi` | `500m` CPU / `256Mi` RAM | 无锁 LRU BPF Map + 宿主机 BGP/路由/NAT 缓存 |
+| **`calico-netdiag-server`** | **`~23m`** | `~114Mi` | `500m` CPU / `256Mi` RAM | 流式 `SharedInformer` + 环形流表惰性压缩 |
+| **`calico-netdiag-probe`** | **`~0m`** | `~10Mi` | `100m` CPU / `64Mi` RAM | 极简空闲探针容器 |
+
+生产环境关键防护设计：
+- **零转发路径侵入**：eBPF 仅挂在只读 `kprobe` 上统计计数，不修改、不延迟也不丢弃业务数据包；Agent 异常重启不影响业务网络转发。
+- **默认轻量被动巡检**：定时健康巡检仅核对普通业务 Service 的 `EndpointSlice` 就绪状态，不对业务端口主动建连；仅人工点击「再次检查此服务」时才单点验证。
+- **大规模集群扩展性**：当集群节点数超过 12 个时，跨节点探针矩阵自动从全互联降采样为环形拓扑，探测开销随节点数保持 $O(N)$ 线性增长。
+- **最小权限与只读开关**：Server ClusterRole 严格限制为只读（`get` / `list` / `watch`）；Agent 上报支持 `AGENT_AUTH_TOKEN` 鉴权；`PriorityClass` 配置 `preemptionPolicy: Never`（绝不抢占业务 Pod）；如生产规范禁止在线抓包，可通过 `DISABLE_TCPDUMP=true` 彻底关闭实时 TCPdump 功能。
+
+---
+
+## 五、技术文档与故障注入实验
+
+### 内置技术文档（`/docs/`）
+
+点击控制台右上角 **「文档」** 即可在线阅读，也可直接在仓库源码中查看：
+
+- **核心实现原理**：[docs-hugo/content/principles.md](docs-hugo/content/principles.md)
+- **性能与网络影响评估**：[docs-hugo/content/performance.md](docs-hugo/content/performance.md)
+- **常用使用教程与实战**：[docs-hugo/content/tutorials.md](docs-hugo/content/tutorials.md)
+
+### Chaos Mesh 与 Calico 故障注入实验手册
+
+仓库提供了一套可在集群一键复现的故障注入实验清单，附完整排查步骤与双视角实机截图：
+
+- 📖 **完整实验手册**：[docs/chaos-network-lab.md](docs/chaos-network-lab.md)
+- 🧪 **实验 YAML 与截图目录**：[docs/lab/](docs/lab/)
+
+实验覆盖 **6 大经典生产故障**：
+1. 跨节点高延迟与抖动（`NetworkChaos: delay`）
+2. 35% 高丢包与 TCP 重传风暴（`NetworkChaos: loss`）
+3. 跨节点双向网络分区（`NetworkChaos: partition`）
+4. `NetworkPolicy` 误配精确端口阻断（`Ingress Policy Drop`）
+5. Service `targetPort` 错配秒回 `RST`（`Connection Refused`）
+6. 外部旧内核服务端 `net.ipv4.tcp_tw_recycle=1` + Calico SNAT 引发“Pod 能通、同节点 Node 不通”（PAWS `TSval` 静默丢包）
 
 ---
 

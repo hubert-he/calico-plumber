@@ -63,6 +63,9 @@ export interface TunnelIfaceInfo {
   mac?: string;
   mtu: number;
   state: string;
+  speedMbps?: number;
+  rxDropped?: number;
+  txDropped?: number;
 }
 
 export interface BIRDProtocol {
@@ -73,6 +76,10 @@ export interface BIRDProtocol {
   since: string;
   info: string;
   peerIP?: string;
+  peerAsn?: number;
+  importedRoutes?: number;
+  exportedRoutes?: number;
+  lastError?: string;
   node?: string;
 }
 
@@ -85,14 +92,21 @@ export interface BGPPeerSummary {
   scope: string;
   state: string;
   since?: string;
+  routeCount?: number;
+  importedRoutes?: number;
+  exportedRoutes?: number;
+  lastError?: string;
 }
 
 export interface TrafficSummaryStats {
   activeFlows: number;
+  windowFlows?: number;
   totalBytesPerSec: number;
   totalPktsPerSec: number;
   avgLatencyMs: number;
   retransmitsPerMin: number;
+  synRetransmitsPerMin?: number;
+  dataRetransmitsPerMin?: number;
   ebpfNodes: number;
   conntrackNodes: number;
 }
@@ -260,6 +274,8 @@ export interface EnrichedFlow {
   latencyP95Ms: number;
   latencyMaxMs: number;
   retransmits: number;
+  synRetransmits?: number;
+  dataRetransmits?: number;
   resets: number;
   connections: number;
   state?: string;
@@ -308,6 +324,8 @@ export interface TopologyEdge {
   latencyP95Ms: number;
   latencyMaxMs: number;
   retransmits: number;
+  synRetransmits?: number;
+  dataRetransmits?: number;
   resets: number;
   flowCount: number;
   crossNode: boolean;
@@ -345,6 +363,8 @@ export interface TopologyGraph {
 export interface TraceFlowRequest {
   srcNamespace: string;
   srcPod: string;
+  srcNode?: string;
+  srcIP?: string;
   targetType: 'pod' | 'service' | 'node' | 'ip';
   dstNamespace?: string;
   dstName?: string;
@@ -352,6 +372,8 @@ export interface TraceFlowRequest {
   protocol: 'TCP' | 'UDP' | 'ICMP';
   dstPort?: number;
   timeoutMs?: number;
+  selectionReason?: string;
+  pinnedFlowLabel?: string;
 }
 
 export interface TraceHop {
@@ -494,12 +516,26 @@ export interface HTTPProbeResponse {
   diagnosis: string;
 }
 
+export type HealthFilterKey =
+  | 'all'
+  | 'abnormal'
+  | 'broken'
+  | 'degraded'
+  | 'no-endpoints'
+  | 'healthy'
+  | 'verified_healthy'
+  | 'partial_untested'
+  | 'passive_ready';
+
 export interface HealthSummaryHeadline {
   nodeCount: number;
   crossNodeHealthy: number;
   crossNodeTotal: number;
   crossNodeConnected: boolean;
   totalServices: number;
+  verifiedHealthyServices?: number;
+  partialUntestedServices?: number;
+  passiveReadyServices?: number;
   brokenServices: number;
   degradedServices: number;
   noEndpointServices: number;
@@ -547,7 +583,7 @@ export interface ServicePortHealth {
   failureKind?: string;
   failureSummary: string;
   shortOutcome?: string;
-  status: 'healthy' | 'degraded' | 'broken' | 'no-endpoints' | 'untested';
+  status: 'healthy' | 'degraded' | 'broken' | 'no-endpoints' | 'untested' | 'expected_closed';
   diagnosis: string;
   recommendedAction: 'inspect_empty_backends' | 'check_port_listening' | 'trace_service_dnat' | 'compare_policy_sources' | 'trace_normal';
   backends: BackendEndpointHealth[];
@@ -564,8 +600,12 @@ export interface ServiceHealthItem {
   probeSourcePod?: string;
   probeSourceNode?: string;
   status: 'healthy' | 'degraded' | 'broken' | 'no-endpoints' | 'headless' | 'untested';
+  healthCategory?: 'verified_healthy' | 'partial_untested' | 'passive_ready' | 'broken' | 'degraded' | 'no-endpoints';
   statusLabel?: string;
   portSummary?: string;
+  lastActiveCheckedAt?: string;
+  lastActiveStatus?: string;
+  lastActiveSummary?: string;
   totalPorts?: number;
   testedPorts?: number;
   healthyPorts?: number;
@@ -587,10 +627,13 @@ export interface ServiceHealthItem {
 export interface GlobalHealthReport {
   checkedAt: string;
   durationMs: number;
+  checkMode?: 'passive' | 'full';
   overallScore: number;
   overallStatus: 'healthy' | 'degraded' | 'critical';
   summaryHeadline?: HealthSummaryHeadline;
   podToPod: {
+    samplingMode?: 'full' | 'ring_hub';
+    totalNodes?: number;
     totalPairs: number;
     healthyPairs: number;
     failedPairs: number;
@@ -650,9 +693,17 @@ export interface GlobalHealthReport {
   serviceBackends: {
     totalServices: number;
     healthyServices: number;
+    verifiedHealthyServices?: number;
+    partialUntestedServices?: number;
+    passiveReadyServices?: number;
     degradedServices: number;
     brokenServices: number;
     noEndpointServices: number;
+    probeSourceNodes?: number;
+    totalReadyNodes?: number;
+    probeSourceNode?: string;
+    probeSourcePod?: string;
+    sourceCoverageNote?: string;
     services: ServiceHealthItem[];
   };
   infrastructure: {
@@ -774,6 +825,7 @@ export interface ClusterChangeEvent {
   namespace?: string;
   object: string;
   summary: string;
+  relevant?: boolean;
 }
 
 export interface IncidentRetestRecord {
@@ -806,13 +858,15 @@ export interface IncidentSnapshot {
   key: string;
   title: string;
   kind: 'service_port' | 'flow_anomaly' | 'traceflow';
-  status: 'active' | 'recovered' | 'intermittent';
+  status: 'active' | 'pending_verify' | 'recovered' | 'intermittent';
   firstSeenAt: string;
   lastSeenAt: string;
   failureCount: number;
   srcNamespace?: string;
   srcPod?: string;
   srcNode?: string;
+  srcIP?: string;
+  srcPort?: number;
   targetNamespace?: string;
   targetService?: string;
   targetClusterIP?: string;
@@ -822,17 +876,25 @@ export interface IncidentSnapshot {
   servicePort?: number;
   backendPort?: number;
   protocol: string;
+  selectionReason?: string;
   initialResult: string;
   initialStatus?: string;
+  initialFailureKind?: string;
   initialFailureSummary?: string;
   initialBackendState?: string;
+  initialReadyBackends?: number;
+  initialTotalBackends?: number;
   failureKind?: string;
   failureSummary: string;
   initialLatencyMs?: number;
   initialBackends?: string[];
   recoveredAt?: string;
+  recoverySource?: string;
+  recoveryTarget?: string;
+  recoveryLatencyMs?: number;
   recoveryNarrative?: string;
   timeline?: ClusterChangeEvent[];
+  otherTimeline?: ClusterChangeEvent[];
   retests?: IncidentRetestRecord[];
 }
 

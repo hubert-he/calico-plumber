@@ -31,16 +31,24 @@ type natKey struct {
 	dstPort uint16
 }
 
-// readConntrackNATIndex builds a fast lookup table of active DNAT (Service ClusterIP -> PodIP) mappings.
+const maxNATIndexFlows = 65536
+
+// readConntrackNATIndex builds a fast, memory-bounded lookup table of active DNAT (Service ClusterIP -> PodIP) mappings.
+// Non-DNAT flows are filtered out before any IP string allocation to prevent heap churn on high-connection nodes.
 func readConntrackNATIndex() map[natKey]natMapping {
 	out := make(map[natKey]natMapping)
 	flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, unix.AF_INET)
 	if err != nil {
 		return out
 	}
+	natCount := 0
 	for _, f := range flows {
 		proto := protoNumToName(f.Forward.Protocol)
 		if proto == "" {
+			continue
+		}
+		// Fast path: skip non-DNAT entries without allocating IP strings
+		if f.Forward.DstPort == f.Reverse.SrcPort && f.Forward.DstIP.Equal(f.Reverse.SrcIP) {
 			continue
 		}
 		origSrc := f.Forward.SrcIP.String()
@@ -54,13 +62,16 @@ func readConntrackNATIndex() map[natKey]natMapping {
 		realSrc := f.Reverse.DstIP.String()
 		realSPort := f.Reverse.DstPort
 
-		if origDst != realDst || origDPort != realDPort {
-			m := natMapping{OrigDstIP: origDst, OrigDstPort: origDPort}
-			// Index by both pre-SNAT src and post-SNAT src, and both directions
-			out[natKey{proto, origSrc, origSPort, realDst, realDPort}] = m
-			out[natKey{proto, realSrc, realSPort, realDst, realDPort}] = m
-			out[natKey{proto, realDst, realDPort, origSrc, origSPort}] = m
-			out[natKey{proto, realDst, realDPort, realSrc, realSPort}] = m
+		m := natMapping{OrigDstIP: origDst, OrigDstPort: origDPort}
+		// Index by both pre-SNAT src and post-SNAT src, and both directions
+		out[natKey{proto, origSrc, origSPort, realDst, realDPort}] = m
+		out[natKey{proto, realSrc, realSPort, realDst, realDPort}] = m
+		out[natKey{proto, realDst, realDPort, origSrc, origSPort}] = m
+		out[natKey{proto, realDst, realDPort, realSrc, realSPort}] = m
+
+		natCount++
+		if natCount >= maxNATIndexFlows {
+			break
 		}
 	}
 	return out
@@ -240,25 +251,31 @@ func (c *conntrackCollector) Poll() ([]model.AgentFlowSample, error) {
 			dTxBytes = 128
 		}
 
+		var synRetrans uint32
+		if retrans > 0 && strings.Contains(strings.ToUpper(state), "SYN") {
+			synRetrans = retrans
+		}
+
 		sample := model.AgentFlowSample{
-			NodeName:    c.nodeName,
-			Engine:      model.TelemetryConntrack,
-			SrcIP:       srcIP,
-			DstIP:       realDstIP,
-			SrcPort:     srcPort,
-			DstPort:     realDstPort,
-			Protocol:    proto,
-			TxBytes:     dTxBytes,
-			RxBytes:     dRxBytes,
-			TxPackets:   dTxPkts,
-			RxPackets:   dRxPkts,
-			RTTAvgUs:    rttUs,
-			RTTMaxUs:    rttUs,
-			RTTSamples:  boolToU32(rttUs > 0),
-			Retransmits: retrans,
-			State:       state,
-			IntervalSec: interval,
-			Timestamp:   now,
+			NodeName:       c.nodeName,
+			Engine:         model.TelemetryConntrack,
+			SrcIP:          srcIP,
+			DstIP:          realDstIP,
+			SrcPort:        srcPort,
+			DstPort:        realDstPort,
+			Protocol:       proto,
+			TxBytes:        dTxBytes,
+			RxBytes:        dRxBytes,
+			TxPackets:      dTxPkts,
+			RxPackets:      dRxPkts,
+			RTTAvgUs:       rttUs,
+			RTTMaxUs:       rttUs,
+			RTTSamples:     boolToU32(rttUs > 0),
+			Retransmits:    retrans,
+			SynRetransmits: synRetrans,
+			State:          state,
+			IntervalSec:    interval,
+			Timestamp:      now,
 		}
 		if origDstIP != realDstIP || origDstPort != realDstPort {
 			sample.ServiceIP = origDstIP

@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"strings"
 	"time"
 
 	"calico-netdiag/pkg/k8s"
@@ -22,7 +24,22 @@ type Client struct {
 	k8sStore   *k8s.Store
 	flows      *flowstore.Store
 	agentPort  int
+	authToken  string
 	httpClient *http.Client
+}
+
+type tokenTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.token != "" {
+		r2 := req.Clone(req.Context())
+		r2.Header.Set("X-Calico-Plumber-Token", t.token)
+		return t.base.RoundTrip(r2)
+	}
+	return t.base.RoundTrip(req)
 }
 
 // NewClient constructs a Node Agent client.
@@ -30,12 +47,15 @@ func NewClient(k8sStore *k8s.Store, flows *flowstore.Store, agentPort int) *Clie
 	if agentPort <= 0 {
 		agentPort = 9191
 	}
+	tok := strings.TrimSpace(os.Getenv("AGENT_AUTH_TOKEN"))
 	return &Client{
 		k8sStore:  k8sStore,
 		flows:     flows,
 		agentPort: agentPort,
+		authToken: tok,
 		httpClient: &http.Client{
-			Timeout: 15 * time.Second,
+			Timeout:   15 * time.Second,
+			Transport: &tokenTransport{base: http.DefaultTransport, token: tok},
 		},
 	}
 }
@@ -271,7 +291,11 @@ func (c *Client) ProxyTCPDumpWS(browserConn *websocket.Conn, nodeName, podUID, p
 		return err
 	}
 	wsURL := "ws" + base[4:] + "/api/diag/tcpdump"
-	agentConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	var wsHdr http.Header
+	if c.authToken != "" {
+		wsHdr = http.Header{"X-Calico-Plumber-Token": []string{c.authToken}}
+	}
+	agentConn, _, err := websocket.DefaultDialer.Dial(wsURL, wsHdr)
 	if err != nil {
 		return fmt.Errorf("connect agent tcpdump ws (%s): %w", nodeName, err)
 	}

@@ -25,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tcpdump \
     iproute2 \
     iptables \
+    nftables \
     ipvsadm \
     conntrack \
     util-linux \

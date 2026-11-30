@@ -21,19 +21,54 @@ import type {
   TraceFlowResult,
 } from './types';
 
-async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const body = await res.json();
-      if (body.error) msg = body.error;
-    } catch {
-      // ignore
+type ApiStatusListener = (ok: boolean, errMsg?: string) => void;
+const statusListeners = new Set<ApiStatusListener>();
+
+export function subscribeApiStatus(fn: ApiStatusListener): () => void {
+  statusListeners.add(fn);
+  return () => {
+    statusListeners.delete(fn);
+  };
+}
+
+function notifyApiStatus(ok: boolean, errMsg?: string) {
+  statusListeners.forEach((fn) => fn(ok, errMsg));
+}
+
+async function fetchJSON<T>(url: string, init?: RequestInit, timeoutMs = 10000): Promise<T> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: init?.signal || controller.signal });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body.error) msg = body.error;
+      } catch {
+        // ignore
+      }
+      if (res.status >= 500) {
+        notifyApiStatus(false, msg);
+      }
+      throw new Error(msg);
     }
-    throw new Error(msg);
+    notifyApiStatus(true);
+    return res.json();
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      const tMsg = `请求超时 (${Math.round(timeoutMs / 1000)}s)`;
+      notifyApiStatus(false, tMsg);
+      throw new Error(tMsg);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.startsWith('HTTP 5')) {
+      notifyApiStatus(false, msg);
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
   }
-  return res.json();
 }
 
 export const api = {
@@ -95,11 +130,15 @@ export const api = {
   },
 
   runTraceFlow: (req: TraceFlowRequest) =>
-    fetchJSON<TraceFlowResult>('/api/v1/traceflow', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(req),
-    }),
+    fetchJSON<TraceFlowResult>(
+      '/api/v1/traceflow',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(req),
+      },
+      25000,
+    ),
 
   getTraceFlowHistory: () =>
     fetchJSON<{ history: TraceFlowResult[] }>('/api/v1/traceflow/history').then((r) => r.history || []),
@@ -135,12 +174,27 @@ export const api = {
       body: JSON.stringify(req),
     }),
 
-  getHealth: () => fetchJSON<GlobalHealthReport>('/api/v1/health'),
+  getHealth: () => fetchJSON<GlobalHealthReport>('/api/v1/health', undefined, 28000),
 
-  runHealthNow: () =>
-    fetchJSON<GlobalHealthReport>('/api/v1/health/run', {
-      method: 'POST',
-    }),
+  runHealthNow: (mode: 'full' | 'passive' = 'full') =>
+    fetchJSON<GlobalHealthReport>(
+      `/api/v1/health/run?mode=${encodeURIComponent(mode)}`,
+      {
+        method: 'POST',
+      },
+      30000,
+    ),
+
+  recheckService: (namespace: string, name: string, sourceNode?: string) =>
+    fetchJSON<GlobalHealthReport>(
+      '/api/v1/health/recheck-service',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ namespace, name, sourceNode }),
+      },
+      18000,
+    ),
 
   getTCPDumpWSUrl: () => {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -189,14 +243,19 @@ export const api = {
     kind?: string;
     srcNamespace?: string;
     srcPod?: string;
+    srcNode?: string;
+    srcIP?: string;
+    srcPort?: number;
     targetNamespace?: string;
     targetService?: string;
     targetClusterIP?: string;
     targetBackendPod?: string;
     targetBackendIP?: string;
+    targetBackendNode?: string;
     servicePort?: number;
     backendPort?: number;
     protocol?: string;
+    selectionReason?: string;
     failureKind?: string;
     failureSummary: string;
     initialLatencyMs?: number;
