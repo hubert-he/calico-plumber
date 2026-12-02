@@ -43,12 +43,12 @@ func RunHTTPProbe(ctx context.Context, podUID, podIP, podDisplay string, req mod
 	}
 
 	var (
-		dnsStart, dnsDone         time.Time
-		connStart, connDone       time.Time
-		tlsStart, tlsDone         time.Time
-		wroteReq, firstRespByte   time.Time
-		resolvedIP, remoteAddr    string
-		tlsState                  *tls.ConnectionState
+		dnsStart, dnsDone       time.Time
+		connStart, connDone     time.Time
+		tlsStart, tlsDone       time.Time
+		wroteReq, firstRespByte time.Time
+		resolvedIP, remoteAddr  string
+		tlsState                *tls.ConnectionState
 	)
 
 	trace := &httptrace.ClientTrace{
@@ -87,7 +87,7 @@ func RunHTTPProbe(ctx context.Context, podUID, podIP, podDisplay string, req mod
 			dialIP := host
 			if net.ParseIP(host) == nil {
 				dnsStart = time.Now()
-				ips, rerr := podResolver.LookupIP(dctx, "ip4", host)
+				ips, rerr := podResolver.LookupIP(dctx, "ip", host)
 				dnsDone = time.Now()
 				if rerr != nil || len(ips) == 0 {
 					return nil, fmt.Errorf("dns lookup %s: %w", host, rerr)
@@ -97,7 +97,7 @@ func RunHTTPProbe(ctx context.Context, podUID, podIP, podDisplay string, req mod
 			}
 			target := net.JoinHostPort(dialIP, port)
 			connStart = time.Now()
-			c, cerr := netns.DialInNetns(dctx, info.NetnsPath, "tcp4", target, nil, timeout)
+			c, cerr := netns.DialInNetns(dctx, info.NetnsPath, "tcp", target, nil, timeout)
 			connDone = time.Now()
 			if cerr == nil {
 				remoteAddr = target

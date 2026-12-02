@@ -613,7 +613,7 @@ func injectTraceProbe(ctx context.Context, nsPath string, req model.AgentTraceCa
 	case "TCP":
 		localAddr := &net.TCPAddr{Port: req.SrcPort}
 		target := net.JoinHostPort(req.DstIP, fmt.Sprintf("%d", req.DstPort))
-		conn, err := netns.DialInNetns(ctx, nsPath, "tcp4", target, localAddr, timeout)
+		conn, err := netns.DialInNetns(ctx, nsPath, "tcp", target, localAddr, timeout)
 		if err != nil {
 			if strings.Contains(err.Error(), "connection refused") {
 				return "RST_REFUSED", nil
@@ -626,7 +626,7 @@ func injectTraceProbe(ctx context.Context, nsPath string, req model.AgentTraceCa
 	case "UDP":
 		localAddr := &net.UDPAddr{Port: req.SrcPort}
 		target := net.JoinHostPort(req.DstIP, fmt.Sprintf("%d", req.DstPort))
-		conn, err := netns.DialInNetns(ctx, nsPath, "udp4", target, localAddr, timeout)
+		conn, err := netns.DialInNetns(ctx, nsPath, "udp", target, localAddr, timeout)
 		if err != nil {
 			return "ERROR", err
 		}

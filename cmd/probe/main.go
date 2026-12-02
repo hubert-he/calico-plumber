@@ -109,7 +109,7 @@ func main() {
 					}
 					results[idx] = probeResult{ID: t.ID, OK: true, LatencyMs: lat, Detail: detail}
 				default: // tcp
-					conn, err := net.DialTimeout("tcp4", t.Target, timeout)
+					conn, err := net.DialTimeout("tcp", t.Target, timeout)
 					lat := round2(float64(time.Since(start).Microseconds()) / 1000.0)
 					if err != nil {
 						results[idx] = probeResult{ID: t.ID, LatencyMs: lat, Error: err.Error()}

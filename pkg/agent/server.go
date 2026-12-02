@@ -345,7 +345,7 @@ func (s *Server) handleHostTCPCheck(w http.ResponseWriter, r *http.Request) {
 				done <- struct{}{}
 			}()
 			st := time.Now()
-			c, err := net.DialTimeout("tcp4", tgt.Address, timeout)
+			c, err := net.DialTimeout("tcp", tgt.Address, timeout)
 			lat := float64(time.Since(st).Microseconds()) / 1000.0
 			lat = float64(int(lat*100)) / 100
 			if err != nil {

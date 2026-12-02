@@ -52,7 +52,7 @@ func RunTCPHandshake(ctx context.Context, podUID, podIP, podDisplay string, req 
 	if net.ParseIP(req.TargetHost) == nil {
 		dnsStart := time.Now()
 		resolver := netns.NewNetnsResolver(info.NetnsPath, timeout)
-		ips, derr := resolver.LookupIP(ctx, "ip4", req.TargetHost)
+		ips, derr := resolver.LookupIP(ctx, "ip", req.TargetHost)
 		dnsMs = roundMs(time.Since(dnsStart))
 		if derr != nil || len(ips) == 0 {
 			resp.Diagnosis = fmt.Sprintf("DNS 解析失败 (%s): %v — 请检查 Pod /etc/resolv.conf 与 CoreDNS 健康状态", req.TargetHost, derr)
@@ -255,7 +255,7 @@ func runSingleHandshakeRound(
 	}
 
 	start := time.Now()
-	conn, dialErr := netns.DialInNetns(ctx, info.NetnsPath, "tcp4", net.JoinHostPort(dstIP, fmt.Sprintf("%d", dstPort)), nil, timeout)
+	conn, dialErr := netns.DialInNetns(ctx, info.NetnsPath, "tcp", net.JoinHostPort(dstIP, fmt.Sprintf("%d", dstPort)), nil, timeout)
 	dialDur := time.Since(start)
 	if conn != nil {
 		_ = conn.Close()
