@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,11 +65,11 @@ func NewClient(k8sStore *k8s.Store, flows *flowstore.Store, agentPort int) *Clie
 // AgentAddress resolves http://<ip>:<port> for a Kubernetes Node.
 func (c *Client) AgentAddress(nodeName string) (string, error) {
 	if snap, ok := c.flows.GetNodeSnapshot(nodeName); ok && snap.AgentPodIP != "" {
-		return fmt.Sprintf("http://%s:%d", snap.AgentPodIP, c.agentPort), nil
+		return fmt.Sprintf("http://%s", net.JoinHostPort(snap.AgentPodIP, strconv.Itoa(c.agentPort))), nil
 	}
 	if node, ok := c.k8sStore.GetNode(nodeName); ok {
 		if ip := k8s.NodeInternalIP(node); ip != "" {
-			return fmt.Sprintf("http://%s:%d", ip, c.agentPort), nil
+			return fmt.Sprintf("http://%s", net.JoinHostPort(ip, strconv.Itoa(c.agentPort))), nil
 		}
 	}
 	return "", fmt.Errorf("agent endpoint not found for node %q", nodeName)
